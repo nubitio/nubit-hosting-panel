@@ -3,7 +3,7 @@ use std::{
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use color_eyre::eyre::{Context, Result, bail};
@@ -71,6 +71,7 @@ pub struct HardenSummary {
     pub html_dir: PathBuf,
     pub wp_config_hardened: bool,
     pub permissions_normalized: bool,
+    pub ownership_synced: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +191,7 @@ pub fn provision(cfg: &Config, store: &Store, opts: ProvisionOptions) -> Result<
     docker::compose_pull(&site_dir)?;
     docker::compose_up(&site_dir)?;
     harden_html_dir(&html_dir)?;
+    sync_html_ownership(&container)?;
 
     if let Some(dump) = dump_path {
         backup::restore(cfg, &server, &provisioned.database, dump)
@@ -262,11 +264,14 @@ pub fn harden_site(sites_dir: &Path, client: &str, slug: &str) -> Result<HardenS
     }
     let wp_config_hardened = harden_wp_config(&html_dir)?;
     normalize_wp_permissions(&html_dir)?;
+    let container = wordpress_container_name(client, slug);
+    let ownership_synced = sync_html_ownership(&container)?;
     Ok(HardenSummary {
         site_dir,
         html_dir,
         wp_config_hardened,
         permissions_normalized: true,
+        ownership_synced,
     })
 }
 
@@ -281,6 +286,7 @@ pub fn audit_site(sites_dir: &Path, client: &str, slug: &str) -> Result<Vec<Audi
     let mut checks = Vec::new();
     audit_wp_config(&html_dir, &mut checks)?;
     audit_permissions(&html_dir, &mut checks)?;
+    audit_container_writable(&wordpress_container_name(client, slug), &mut checks);
     audit_risky_files(&html_dir, &mut checks)?;
     audit_uploads_php(&html_dir, &mut checks)?;
     Ok(checks)
@@ -824,6 +830,38 @@ fn harden_html_dir(html_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Alinea el owner del árbol html con el usuario que corre Apache/PHP dentro
+/// del contenedor (`www-data`, imagen oficial `wordpress:*-apache`). Sin esto,
+/// `chmod` por sí solo no basta: WordPress no puede escribir en `wp-content`
+/// para instalar/actualizar plugins y temas.
+fn sync_html_ownership(container: &str) -> Result<bool> {
+    let status = Command::new("docker")
+        .args([
+            "exec",
+            container,
+            "chown",
+            "-R",
+            "www-data:www-data",
+            "/var/www/html",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => Ok(true),
+        Ok(_) => {
+            eprintln!(
+                "advertencia: docker exec chown falló en {container} (¿el contenedor está corriendo?)"
+            );
+            Ok(false)
+        }
+        Err(err) => {
+            eprintln!("advertencia: no se pudo ejecutar docker exec chown en {container}: {err}");
+            Ok(false)
+        }
+    }
+}
+
 fn harden_wp_config(html_dir: &Path) -> Result<bool> {
     let path = html_dir.join("wp-config.php");
     if !path.is_file() {
@@ -837,6 +875,9 @@ fn harden_wp_config(html_dir: &Path) -> Result<bool> {
     }
     if !raw.contains("WP_AUTO_UPDATE_CORE") {
         additions.push("define('WP_AUTO_UPDATE_CORE', 'minor');");
+    }
+    if !raw.contains("FS_METHOD") {
+        additions.push("define('FS_METHOD', 'direct');");
     }
     if additions.is_empty() {
         return Ok(false);
@@ -901,6 +942,19 @@ fn audit_wp_config(html_dir: &Path, checks: &mut Vec<AuditCheck>) -> Result<()> 
             "falta política explícita de auto-update core".to_string()
         },
     });
+    checks.push(AuditCheck {
+        status: if raw.contains("FS_METHOD") {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Warn
+        },
+        name: "FS_METHOD".to_string(),
+        detail: if raw.contains("FS_METHOD") {
+            "método de escritura directa configurado".to_string()
+        } else {
+            "falta define('FS_METHOD', 'direct'); WordPress puede pedir FTP para instalar/actualizar plugins y temas".to_string()
+        },
+    });
     Ok(())
 }
 
@@ -947,6 +1001,37 @@ fn audit_permissions(html_dir: &Path, checks: &mut Vec<AuditCheck>) -> Result<()
         });
     }
     Ok(())
+}
+
+/// Verifica, ejecutando el test dentro del propio contenedor, si el usuario
+/// que corre Apache/PHP (`www-data`) puede crear/borrar archivos en
+/// `wp-content/upgrade`. Esto detecta directamente el escenario "no puedo
+/// actualizar plugins/temas", que un chequeo de bits de permiso en el host
+/// puede no capturar cuando el owner real difiere de `www-data`.
+fn audit_container_writable(container: &str, checks: &mut Vec<AuditCheck>) {
+    let script = "mkdir -p wp-content/upgrade && f=wp-content/upgrade/.hostingctl-write-test && touch \"$f\" && rm -f \"$f\"";
+    let status = Command::new("docker")
+        .args(["exec", container, "sh", "-c", script])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let writable = matches!(status, Ok(status) if status.success());
+    checks.push(AuditCheck {
+        status: if writable {
+            CheckStatus::Pass
+        } else {
+            CheckStatus::Warn
+        },
+        name: "escritura wp-content/upgrade (www-data)".to_string(),
+        detail: if writable {
+            "el proceso web puede crear/eliminar archivos; updates directos deberían funcionar"
+                .to_string()
+        } else {
+            format!(
+                "www-data no puede escribir en wp-content/upgrade dentro de {container}; corre `hostingctl wp harden` para sincronizar ownership, o revisa que el contenedor esté corriendo"
+            )
+        },
+    });
 }
 
 fn audit_risky_files(html_dir: &Path, checks: &mut Vec<AuditCheck>) -> Result<()> {

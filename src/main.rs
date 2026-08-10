@@ -1212,6 +1212,14 @@ fn main() -> Result<()> {
                         "sin cambios"
                     }
                 );
+                println!(
+                    "ownership:   {}",
+                    if summary.ownership_synced {
+                        "sincronizado con www-data"
+                    } else {
+                        "no se pudo sincronizar (¿contenedor corriendo?)"
+                    }
+                );
                 if !no_apply_caddy {
                     caddy::apply(
                         &cfg,
