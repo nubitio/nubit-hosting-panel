@@ -1,0 +1,25 @@
+# Controles de seguridad comunes de NubitLabs (SGSI POL-003): Trivy (dependencias,
+# secretos, Dockerfile) + SBOM, Semgrep SAST y gitleaks sobre todo el historial.
+# Lógica en nubitio/.github/.github/workflows/reusable-security.yml.
+# Modo reporte (fail-on-findings: false) hasta cerrar el triage inicial; luego
+# pasar a true y marcar el check como requerido en el ruleset.
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    uses: nubitio/.github/.github/workflows/reusable-security.yml@main
+    with:
+      semgrep-configs: "p/rust"
+      runner_provider: github
+      fail-on-findings: false
