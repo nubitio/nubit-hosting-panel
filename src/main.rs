@@ -185,7 +185,7 @@ enum DeploySubcommand {
         #[arg(long)]
         no_app_env: bool,
         /// Imagen hermana `<imagen><sufijo>` con el mismo tag que la web (p. ej. -cron)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         image_suffix: Option<String>,
         /// Comando completo tras `--`; el primer elemento reemplaza el entrypoint
         #[arg(last = true, required = true)]
@@ -2247,6 +2247,39 @@ mod tests {
             },
             _ => panic!("expected wp canonicalize-domain"),
         }
+    }
+
+    #[test]
+    fn cli_accepts_an_image_suffix_that_starts_with_a_hyphen() {
+        let cli = Cli::try_parse_from([
+            "hostingctl",
+            "deploy",
+            "role-set",
+            "acme",
+            "shop",
+            "cron",
+            "--kind",
+            "worker",
+            "--image-suffix",
+            "-cron",
+            "--",
+            "crond",
+            "-f",
+        ])
+        .unwrap();
+        let Command::Deploy(DeployCommand {
+            command:
+                DeploySubcommand::RoleSet {
+                    image_suffix,
+                    command,
+                    ..
+                },
+        }) = cli.command
+        else {
+            panic!("esperaba deploy role-set");
+        };
+        assert_eq!(image_suffix.as_deref(), Some("-cron"));
+        assert_eq!(command, ["crond", "-f"]);
     }
 
     #[test]
