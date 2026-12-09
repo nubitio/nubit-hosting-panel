@@ -10,6 +10,7 @@ use crate::{
 pub fn render_block(apps: &[App], aliases: &[DomainAlias]) -> String {
     let mut out = String::new();
     out.push_str("# This file is managed by hostingctl. Do not edit manually.\n\n");
+    out.push_str(RESILIENCE_SNIPPET);
     for app in apps {
         let (redirect_aliases, proxy_aliases): (Vec<&DomainAlias>, Vec<&DomainAlias>) = aliases
             .iter()
@@ -35,7 +36,7 @@ pub fn render_block(apps: &[App], aliases: &[DomainAlias]) -> String {
         let hardening = render_wordpress_hardening(&app.upstream);
         let proxy = render_proxy(&app.upstream);
         out.push_str(&format!(
-            "# client: {client} app: {slug}\n{domains} {{\n  encode zstd gzip\n{hardening}{proxy}\n}}\n\n",
+            "# client: {client} app: {slug}\n{domains} {{\n  encode zstd gzip\n  import {RESILIENCE_SNIPPET_NAME}\n{hardening}{proxy}\n}}\n\n",
             client = app.client_slug,
             slug = app.slug,
             domains = domains,
@@ -52,12 +53,70 @@ fn is_www_alias_for(alias: &str, canonical: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Layer 1: while a container restarts nothing listens on the upstream and the
+/// dial fails. Caddy keeps retrying for a while instead of answering 502 right
+/// away, so a short restart only looks like a slow response. Only failed dials
+/// are retried: a request is never sent twice to a live upstream.
+const LB_TRY_DURATION: &str = "15s";
+const LB_TRY_INTERVAL: &str = "250ms";
+
+const RESILIENCE_SNIPPET_NAME: &str = "hostingctl_resilience";
+
+/// Layer 2: once the retries run out, answer with a "being updated" page
+/// instead of Caddy's empty 502. The status stays 502/503/504 so monitors and
+/// search engines still see the outage; JSON clients get a JSON body.
+/// `Retry-After` and the page's own reload use the same 15 seconds.
+///
+/// Bodies are backtick-quoted Caddyfile tokens. They must not contain `{$`
+/// (parse-time env substitution) and the HTML has no `{`, so placeholders
+/// cannot be confused with markup. The JSON body's braces are an unknown
+/// placeholder, which Caddy leaves untouched.
+const RESILIENCE_SNIPPET: &str = concat!(
+    "(hostingctl_resilience) {\n",
+    "  handle_errors {\n",
+    "    @hostingctl_down expression `{err.status_code} in [502, 503, 504]`\n",
+    "    handle @hostingctl_down {\n",
+    "      header Cache-Control \"no-store\"\n",
+    "      header Retry-After \"15\"\n",
+    "      @hostingctl_json header Accept *application/json*\n",
+    "      handle @hostingctl_json {\n",
+    "        header Content-Type \"application/json\"\n",
+    "        respond `{\"error\":\"service_unavailable\",\"message\":\"El servicio se est\\u00e1 actualizando\",\"retry_after\":15}` {err.status_code}\n",
+    "      }\n",
+    "      handle {\n",
+    "        header Content-Type \"text/html; charset=utf-8\"\n",
+    "        respond `<!DOCTYPE html>\n",
+    "<html lang=\"es\">\n",
+    "<head>\n",
+    "<meta charset=\"utf-8\">\n",
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+    "<meta http-equiv=\"refresh\" content=\"15\">\n",
+    "<meta name=\"robots\" content=\"noindex\">\n",
+    "<title>Actualizando el sitio</title>\n",
+    "</head>\n",
+    "<body style=\"margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f6f7f9;color:#1f2933;font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif\">\n",
+    "<main style=\"max-width:28rem;padding:2rem;text-align:center\">\n",
+    "<svg width=\"40\" height=\"40\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#3b82f6\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\"/><path d=\"M3 3v5h5\"/><path d=\"M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16\"/><path d=\"M16 16h5v5\"/></svg>\n",
+    "<h1 style=\"font-size:1.35rem;margin:1rem 0 .5rem\">Estamos actualizando el sitio</h1>\n",
+    "<p style=\"margin:0;line-height:1.5;color:#52606d\">Vuelve en unos segundos. Esta p&aacute;gina se recargar&aacute; sola.</p>\n",
+    "</main>\n",
+    "</body>\n",
+    "</html>` {err.status_code}\n",
+    "      }\n",
+    "    }\n",
+    "  }\n",
+    "}\n\n",
+);
+
 fn render_proxy(upstream: &str) -> String {
-    if upstream.starts_with("https://") {
-        format!("  reverse_proxy {upstream} {{\n    header_up Host {{upstream_hostport}}\n  }}")
+    let host_header = if upstream.starts_with("https://") {
+        "    header_up Host {upstream_hostport}\n"
     } else {
-        format!("  reverse_proxy {upstream}")
-    }
+        ""
+    };
+    format!(
+        "  reverse_proxy {upstream} {{\n{host_header}    lb_try_duration {LB_TRY_DURATION}\n    lb_try_interval {LB_TRY_INTERVAL}\n  }}"
+    )
 }
 
 fn render_wordpress_hardening(upstream: &str) -> String {
@@ -258,6 +317,57 @@ mod tests {
         );
         assert!(rendered.contains("dimexa.com.pe {\n  encode zstd gzip"));
         assert!(rendered.contains("reverse_proxy dimexa_wordpress:80"));
+    }
+
+    #[test]
+    fn render_block_retries_upstream_and_serves_update_page() {
+        let rendered = render_block(
+            &[App {
+                id: "app-1".into(),
+                client_slug: "porteroseguro".into(),
+                slug: "web".into(),
+                domain: "porteroseguro.nubit.site".into(),
+                upstream: "tomcat_porteroseguro:8080".into(),
+                notes: None,
+                created_at: Utc::now(),
+            }],
+            &[],
+        );
+
+        assert_eq!(rendered.matches("(hostingctl_resilience) {").count(), 1);
+        assert!(rendered.contains(
+            "porteroseguro.nubit.site {\n  encode zstd gzip\n  import hostingctl_resilience\n"
+        ));
+        assert!(rendered.contains("lb_try_duration 15s"));
+        assert!(rendered.contains("{err.status_code} in [502, 503, 504]"));
+        assert!(
+            !rendered.contains("{$"),
+            "env placeholders are expanded at parse time"
+        );
+    }
+
+    #[test]
+    fn render_block_does_not_import_resilience_into_redirects() {
+        let app = App {
+            id: "app-1".into(),
+            client_slug: "dimexa".into(),
+            slug: "web".into(),
+            domain: "dimexa.com.pe".into(),
+            upstream: "dimexa_wordpress:80".into(),
+            notes: None,
+            created_at: Utc::now(),
+        };
+        let rendered = render_block(
+            std::slice::from_ref(&app),
+            &[DomainAlias {
+                id: "alias-1".into(),
+                app_id: app.id.clone(),
+                domain: "www.dimexa.com.pe".into(),
+                created_at: Utc::now(),
+            }],
+        );
+
+        assert_eq!(rendered.matches("import hostingctl_resilience").count(), 1);
     }
 
     #[test]

@@ -14,6 +14,7 @@
 - Caddy en archivo gestionado separado: `hostingctl.caddy`.
 - `caddy bootstrap` para agregar `import hostingctl.caddy` al Caddyfile principal.
 - `caddy apply` con backup y validación antes de reload.
+- Cada sitio reintenta el upstream hasta 15 s (reinicios cortos no dan 502) y, si sigue caído, muestra una página "Estamos actualizando el sitio" (JSON si el cliente pide `application/json`), manteniendo el status 502/503/504.
 - DB servers sin secretos en SQLite.
 - Credenciales DB por env var o `config.toml`; env var tiene prioridad.
 - MariaDB/MySQL: crear databases, crear usuarios, grants, provision, reset password, backup y restore local.
