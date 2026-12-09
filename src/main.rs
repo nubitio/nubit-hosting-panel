@@ -184,6 +184,9 @@ enum DeploySubcommand {
         /// Usar solo <app>.<rol>.env, sin las variables de <app>.env
         #[arg(long)]
         no_app_env: bool,
+        /// Imagen hermana `<imagen><sufijo>` con el mismo tag que la web (p. ej. -cron)
+        #[arg(long)]
+        image_suffix: Option<String>,
         /// Comando completo tras `--`; el primer elemento reemplaza el entrypoint
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -1402,6 +1405,7 @@ fn main() -> Result<()> {
                 replaces,
                 timeout,
                 no_app_env,
+                image_suffix,
                 command,
             } => {
                 let app = find_app(&store, &client, &slug)?;
@@ -1421,6 +1425,9 @@ fn main() -> Result<()> {
                     }
                     deploy::validate_docker_name("contenedor", old)?;
                 }
+                if let Some(suffix) = &image_suffix {
+                    deploy::validate_image_suffix(suffix)?;
+                }
                 if health_cmd.is_some() && kind == store::RoleKind::Task {
                     bail!("--health-cmd es solo para workers");
                 }
@@ -1439,6 +1446,7 @@ fn main() -> Result<()> {
                     replaces,
                     timeout_secs: timeout.unwrap_or(default_timeout),
                     app_env: !no_app_env,
+                    image_suffix,
                     created_at: chrono::Utc::now(),
                 })?;
                 println!(
@@ -1519,10 +1527,14 @@ fn main() -> Result<()> {
                         println!("serving: {}", app.upstream);
                         for role in store.list_deploy_roles(&app.id)? {
                             println!(
-                                "rol:     {} [{}] {}{}",
+                                "rol:     {} [{}] {}{}{}",
                                 role.name,
                                 role.kind.as_str(),
                                 role.command.join(" "),
+                                role.image_suffix
+                                    .as_deref()
+                                    .map(|s| format!(" (imagen {}{s})", t.image))
+                                    .unwrap_or_default(),
                                 role.replaces
                                     .as_deref()
                                     .map(|r| format!(" (reemplaza {r})"))

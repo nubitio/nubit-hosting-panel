@@ -85,6 +85,9 @@ pub struct DeployRole {
     pub timeout_secs: u64,
     /// Recibir también las variables de `<app>.env`; si no, solo las del rol.
     pub app_env: bool,
+    /// Imagen hermana del mismo repositorio (`<imagen><sufijo>`, p. ej. `-cron`)
+    /// con el mismo tag que la web; sin él, el rol usa la imagen de la web.
+    pub image_suffix: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -327,6 +330,10 @@ const MIGRATIONS: &[&str] = &[
     // v8 — alias de la web en las redes del stack
     r#"
     ALTER TABLE deploy_targets ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]';
+    "#,
+    // v9 — rol con imagen hermana (`<imagen><sufijo>`, mismo tag)
+    r#"
+    ALTER TABLE deploy_roles ADD COLUMN image_suffix TEXT;
     "#,
 ];
 
@@ -960,11 +967,12 @@ impl Store {
             bail!("el rol necesita un comando");
         }
         self.conn.execute(
-            "INSERT INTO deploy_roles (app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at, app_env)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO deploy_roles (app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at, app_env, image_suffix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(app_id, name) DO UPDATE SET kind = excluded.kind, command = excluded.command,
                 volumes = excluded.volumes, memory = excluded.memory, health_cmd = excluded.health_cmd,
-                replaces = excluded.replaces, timeout_secs = excluded.timeout_secs, app_env = excluded.app_env",
+                replaces = excluded.replaces, timeout_secs = excluded.timeout_secs, app_env = excluded.app_env,
+                image_suffix = excluded.image_suffix",
             params![
                 role.app_id,
                 role.name,
@@ -977,6 +985,7 @@ impl Store {
                 role.timeout_secs as i64,
                 role.created_at.to_rfc3339(),
                 role.app_env,
+                role.image_suffix,
             ],
         )?;
         Ok(())
@@ -996,7 +1005,7 @@ impl Store {
     /// Roles de la app en orden de nombre: las tareas corren en ese orden.
     pub fn list_deploy_roles(&self, app_id: &str) -> Result<Vec<DeployRole>> {
         let mut stmt = self.conn.prepare(
-            "SELECT app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at, app_env
+            "SELECT app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at, app_env, image_suffix
              FROM deploy_roles WHERE app_id = ?1 ORDER BY name",
         )?;
         let rows = stmt.query_map([app_id], |row| {
@@ -1021,6 +1030,7 @@ impl Store {
                 timeout_secs: row.get::<_, i64>(8)?.max(1) as u64,
                 created_at: parse_dt(row.get::<_, String>(9)?)?,
                 app_env: row.get(10)?,
+                image_suffix: row.get(11)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -1383,6 +1393,7 @@ mod tests {
             replaces: Some("web-worker-1".into()),
             timeout_secs: 30,
             app_env: name != "migrate",
+            image_suffix: None,
             created_at: Utc::now(),
         };
         store

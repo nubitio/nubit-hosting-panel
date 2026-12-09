@@ -92,7 +92,17 @@ pub fn run(
         Ok(()) => {
             store.finish_deploy(&record.id, "succeeded", None)?;
             println!("✓ deploy listo: {} sirve {}", plan.next, image_ref);
-            match prune_images(store, &app.id, &target.image, cfg.deploy_keep_images) {
+            let suffixes: Vec<String> = roles
+                .iter()
+                .filter_map(|r| r.image_suffix.clone())
+                .collect();
+            match prune_images(
+                store,
+                &app.id,
+                &target.image,
+                &suffixes,
+                cfg.deploy_keep_images,
+            ) {
                 Ok(removed) if !removed.is_empty() => {
                     println!("imágenes antiguas eliminadas: {}", removed.join(", "))
                 }
@@ -151,6 +161,18 @@ fn execute(
 ) -> Result<()> {
     println!("→ descargando imagen");
     ensure_image(cfg, image_ref, &target.image, opts.registry.as_ref())?;
+    // Las imágenes hermanas se resuelven y descargan antes de tocar nada: si
+    // falta una, el deploy falla con la versión actual intacta.
+    let mut role_refs = std::collections::HashMap::new();
+    for role in roles {
+        let reference = role_image_ref(&target.image, image_ref, role.image_suffix.as_deref())
+            .wrap_err_with(|| format!("rol {}", role.name))?;
+        if reference != image_ref {
+            ensure_image(cfg, &reference, &target.image, opts.registry.as_ref())
+                .wrap_err_with(|| format!("imagen del rol {}", role.name))?;
+        }
+        role_refs.insert(role.name.clone(), reference);
+    }
 
     if target.backup_db {
         println!("→ respaldando bases de la app");
@@ -159,7 +181,7 @@ fn execute(
 
     for role in roles.iter().filter(|r| r.kind == RoleKind::Task) {
         println!("→ tarea {}", role.name);
-        run_task(cfg, app, target, role, image_ref)
+        run_task(cfg, app, target, role, &role_refs[&role.name])
             .wrap_err_with(|| format!("la tarea {} falló", role.name))?;
     }
 
@@ -204,7 +226,7 @@ fn execute(
     let mut failed = Vec::new();
     for role in roles.iter().filter(|r| r.kind == RoleKind::Worker) {
         println!("→ worker {}", role.name);
-        if let Err(err) = replace_worker(cfg, app, target, role, image_ref) {
+        if let Err(err) = replace_worker(cfg, app, target, role, &role_refs[&role.name]) {
             eprintln!("error: worker {}: {err:#}", role.name);
             failed.push(role.name.clone());
         }
@@ -640,6 +662,55 @@ fn role_args(
     args
 }
 
+/// Cada referencia más sus imágenes hermanas (las que tienen tag).
+fn with_siblings(image: &str, refs: &[String], suffixes: &[String]) -> Vec<String> {
+    let mut out = refs.to_vec();
+    for reference in refs {
+        for suffix in suffixes {
+            if let Ok(sibling) = role_image_ref(image, reference, Some(suffix))
+                && !out.contains(&sibling)
+            {
+                out.push(sibling);
+            }
+        }
+    }
+    out
+}
+
+/// Imagen de un rol: la de la web, o la hermana `<imagen><sufijo>` con el mismo
+/// tag. Un digest no sirve para la hermana (sería otra imagen sin relación), así
+/// que esas apps despliegan por tag.
+pub fn role_image_ref(image: &str, image_ref: &str, suffix: Option<&str>) -> Result<String> {
+    let Some(suffix) = suffix else {
+        return Ok(image_ref.to_string());
+    };
+    match image_ref
+        .strip_prefix(image)
+        .and_then(|r| r.strip_prefix(':'))
+    {
+        Some(tag) if !tag.contains('@') => Ok(format!("{image}{suffix}:{tag}")),
+        _ => bail!(
+            "usa la imagen {image}{suffix} con el tag de la web: despliega con un tag, no con un digest"
+        ),
+    }
+}
+
+/// Sufijo de imagen hermana: separador y minúsculas, sin `/` (queda en el mismo
+/// repositorio del registro, el que autoriza la clave de deploy).
+pub fn validate_image_suffix(suffix: &str) -> Result<()> {
+    let ok = suffix.len() >= 2
+        && suffix.len() <= 32
+        && suffix.starts_with(['-', '_', '.'])
+        && !suffix.ends_with(['-', '_', '.'])
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'));
+    if !ok {
+        bail!("sufijo de imagen inválido `{suffix}`; usa algo como -cron");
+    }
+    Ok(())
+}
+
 /// `origen:destino[:opciones]` sin espacios.
 pub fn validate_volume(volume: &str) -> Result<()> {
     if !volume.contains(':') || volume.chars().any(char::is_whitespace) {
@@ -852,15 +923,22 @@ fn write_private(path: &Path, contents: &str) -> Result<()> {
 /// u otra app, corriendo o detenido). Nunca toca imágenes que hostingctl no trajo,
 /// p. ej. una descargada a mano para un deploy futuro. Quita la referencia exacta
 /// del historial, no el id: si la imagen tiene otros tags, estos se conservan.
-fn prune_images(store: &Store, app_id: &str, image: &str, keep: usize) -> Result<Vec<String>> {
+fn prune_images(
+    store: &Store,
+    app_id: &str,
+    image: &str,
+    suffixes: &[String],
+    keep: usize,
+) -> Result<Vec<String>> {
     let history = store.list_deploys(app_id, 200)?;
-    let kept = refs_to_keep(&history, image, keep);
+    let kept = with_siblings(image, &refs_to_keep(&history, image, keep), suffixes);
     let mut keep_ids: std::collections::HashSet<String> =
         kept.iter().filter_map(|r| image_id(r)).collect();
     keep_ids.extend(container_image_ids()?);
 
     let mut removed = Vec::new();
-    for reference in prune_candidates(&history, image, &kept) {
+    let candidates = with_siblings(image, &prune_candidates(&history, image, &kept), suffixes);
+    for reference in candidates {
         let Some(id) = image_id(&reference) else {
             continue; // ya no está en el servidor
         };
@@ -1416,6 +1494,7 @@ mod tests {
             replaces: None,
             timeout_secs: 30,
             app_env: true,
+            image_suffix: None,
             created_at: Utc::now(),
         }
     }
@@ -1806,5 +1885,51 @@ mod tests {
         assert!(matches!(cli.command, RemoteCommand::Deploy { .. }));
         assert!(RemoteCli::try_parse_from("rm -rf /".split_whitespace()).is_err());
         assert!(RemoteCli::try_parse_from("deploy nubit web".split_whitespace()).is_err());
+    }
+
+    #[test]
+    fn sibling_image_follows_the_web_tag_and_refuses_digests() {
+        let image = "ghcr.io/acme/shop";
+        assert_eq!(
+            role_image_ref(image, "ghcr.io/acme/shop:sha-1a2b3c4", Some("-cron")).unwrap(),
+            "ghcr.io/acme/shop-cron:sha-1a2b3c4"
+        );
+        assert_eq!(
+            role_image_ref(image, "ghcr.io/acme/shop:v1", None).unwrap(),
+            "ghcr.io/acme/shop:v1"
+        );
+        // Un digest es de la web: la hermana no tiene ese mismo digest.
+        assert!(role_image_ref(image, "ghcr.io/acme/shop@sha256:abc", Some("-cron")).is_err());
+        assert!(role_image_ref(image, "ghcr.io/acme/shop:v1@sha256:abc", Some("-cron")).is_err());
+        for bad in [
+            "cron",
+            "-",
+            "-cron-",
+            "/evil",
+            "-Cron",
+            "-a/b",
+            "-cron:latest",
+        ] {
+            assert!(validate_image_suffix(bad).is_err(), "{bad}");
+        }
+        assert!(validate_image_suffix("-cron").is_ok());
+        assert!(validate_image_suffix("_worker.v2").is_ok());
+    }
+
+    #[test]
+    fn pruning_covers_sibling_images() {
+        let refs = vec![
+            "ghcr.io/acme/shop:sha-1".to_string(),
+            "ghcr.io/acme/shop@sha256:ab".to_string(),
+        ];
+        let out = with_siblings("ghcr.io/acme/shop", &refs, &["-cron".to_string()]);
+        assert_eq!(
+            out,
+            vec![
+                "ghcr.io/acme/shop:sha-1",
+                "ghcr.io/acme/shop@sha256:ab",
+                "ghcr.io/acme/shop-cron:sha-1"
+            ]
+        );
     }
 }
