@@ -219,6 +219,7 @@ hostingctl deploy role-set nubit vinka backup --kind worker --volume vinka_backu
 - Variables: las de `<app>.env` más `<app>.<rol>.env` solo para ese rol. Lo que la web no debe ver (p. ej. la contraseña del dueño de la base) va solo en el archivo del rol. Con `--no-app-env` el rol recibe solo su archivo: útil para que una tarea o un respaldo no vean los secretos de la web.
 - Cada worker se detiene antes de arrancar el nuevo, así un scheduler nunca corre dos veces. `--replaces` detiene, sin borrarlo, el contenedor ajeno que hacía ese trabajo (p. ej. el de Portainer) en el primer deploy.
 - `--timeout`: tiempo máximo de una tarea (600 s por defecto) o de apagado ordenado de un worker (30 s).
+- `--image-suffix -cron`: el rol usa la imagen hermana `<imagen>-cron` con el mismo tag que la web (p. ej. un cron liviano que el CI publica junto a la app). Las dos se descargan antes de empezar; la app debe desplegar por tag, no por digest. Las imágenes hermanas antiguas se limpian junto con las de la web.
 - Si un worker no arranca, la web nueva ya sirve: el deploy queda `failed` con ese detalle y el worker queda detenido para revisar sus logs.
 - Un rollback corre las tareas con la imagen anterior: las migraciones deben tolerarlo (solo agregar columnas y tablas, no borrarlas en el mismo release).
 - `hostingctl deploy role-delete <cliente> <app> <rol> --yes` quita el rol y su contenedor. `deploy history` muestra redes y roles.
