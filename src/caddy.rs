@@ -140,14 +140,16 @@ const ACCESS_LOG_SNIPPET_NAME: &str = "hostingctl_access_log";
 /// Access log for every site, so an incident can be traced back through the proxy (SGSI: NC-011 found no proxy log).
 /// Caddy only logs the sites that carry a `log` directive, so every generated site imports this snippet and the
 /// hand-written sites of the Caddyfile can import it too. All sites share one JSON file in Caddy's data volume,
-/// rolled at 100 MiB and kept 90 days (client IPs are personal data: the retention is the SGSI's, not "forever").
+/// rolled at 100 MiB (gzipped when rolled) and kept 90 days (client IPs are personal data: the retention is the
+/// SGSI's, not "forever"). `roll_keep` is only a ceiling so that the 90 days, not the file count, decide: on ops the
+/// sites write about 200 MiB a day, two rolls, so 90 days are some 180 files of ~10 MiB each.
 /// Caddy leaves the Authorization and Cookie headers out of access logs by default.
 const ACCESS_LOG_SNIPPET: &str = concat!(
     "(hostingctl_access_log) {\n",
     "  log {\n",
     "    output file /data/logs/access.log {\n",
     "      roll_size 100MiB\n",
-    "      roll_keep 30\n",
+    "      roll_keep 250\n",
     "      roll_keep_for 2160h\n",
     "    }\n",
     "    format json\n",
