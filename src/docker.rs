@@ -19,6 +19,43 @@ pub fn container_name_from_upstream(upstream: &str) -> Option<String> {
     }
 }
 
+/// Contenedor que sirve un upstream. `<base>_live` es el alias estable de los
+/// deploys blue/green: se resuelve al color que está corriendo.
+pub fn app_container(upstream: &str) -> Option<String> {
+    let name = container_name_from_upstream(upstream)?;
+    if let Some(base) = name.strip_suffix("_live")
+        && let Some(active) = active_color(base)
+    {
+        return Some(active);
+    }
+    Some(name)
+}
+
+/// El color (`<base>_blue` o `<base>_green`) que corre; si corren los dos, el
+/// que arrancó último.
+pub fn active_color(base: &str) -> Option<String> {
+    ["blue", "green"]
+        .iter()
+        .filter_map(|color| {
+            let name = format!("{base}_{color}");
+            let out = Command::new("docker")
+                .args([
+                    "inspect",
+                    "--format",
+                    "{{.State.Running}} {{.State.StartedAt}}",
+                    &name,
+                ])
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let (running, started) = text.split_once(' ')?;
+            (out.status.success() && running == "true").then(|| (started.to_string(), name))
+        })
+        .max()
+        .map(|(_, name)| name)
+}
+
 pub fn logs(container: &str, tail: usize, follow: bool, since: Option<&str>) -> Result<()> {
     let mut cmd = Command::new("docker");
     cmd.arg("logs").arg("--tail").arg(tail.to_string());

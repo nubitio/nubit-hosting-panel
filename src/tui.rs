@@ -516,7 +516,7 @@ impl TuiState {
     fn refresh_container_status(&mut self) {
         self.container_status.clear();
         for app in &self.apps {
-            let Some(host) = docker::container_name_from_upstream(&app.upstream) else {
+            let Some(host) = docker::app_container(&app.upstream) else {
                 continue;
             };
             if let Ok(out) = std::process::Command::new("docker")
@@ -2470,7 +2470,7 @@ fn push_wrapped_line(lines: &mut Vec<String>, line: &str, width: usize) {
 }
 
 fn spawn_logs_modal(app: &HostingApp) -> Result<LogsModal> {
-    let container = docker::container_name_from_upstream(&app.upstream)
+    let container = docker::app_container(&app.upstream)
         .ok_or_else(|| color_eyre::eyre::eyre!("app no apunta a contenedor local"))?;
     let (child, rx) = spawn_log_stream(&container, 300)?;
     Ok(LogsModal {
@@ -2531,7 +2531,7 @@ fn clear_logs_modal(logs: &mut LogsModal) {
 fn spawn_shell_modal(app: &HostingApp, area: Rect) -> Result<ShellModal> {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
-    let container = docker::container_name_from_upstream(&app.upstream)
+    let container = docker::app_container(&app.upstream)
         .ok_or_else(|| color_eyre::eyre::eyre!("app no apunta a contenedor local"))?;
     let rows = area.height.saturating_sub(4).max(5);
     let cols = area.width.saturating_sub(4).max(20);
@@ -2933,9 +2933,7 @@ fn draw_dashboard(frame: &mut Frame, state: &TuiState, area: Rect) {
     let container_apps: Vec<(&HostingApp, String)> = state
         .apps
         .iter()
-        .filter_map(|app| {
-            docker::container_name_from_upstream(&app.upstream).map(|name| (app, name))
-        })
+        .filter_map(|app| docker::app_container(&app.upstream).map(|name| (app, name)))
         .collect();
     let running = container_apps
         .iter()

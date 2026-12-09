@@ -172,7 +172,9 @@ El backup genera `.sql.gz` en:
 2. Si la app tiene `--backup-db`, respalda sus bases.
 3. Arranca la versión nueva al lado de la actual (`<cliente>_<app>_blue` / `_green`).
 4. Espera a que `--health-path` responda 2xx, probando desde el contenedor de Caddy.
-5. Apunta Caddy al contenedor nuevo (reload sin cortar conexiones) y detiene el anterior.
+5. Le pasa al contenedor nuevo el alias estable `<cliente>_<app>_live` en la red de Caddy y, tras unos segundos, detiene el anterior.
+
+Caddy apunta siempre a `<cliente>_<app>_live`, así un deploy no recarga Caddy: una recarga corta los handshakes TLS en curso en ese instante, en todos los sitios del servidor. Solo el primer deploy de una app (o el que la trae de otro upstream) cambia su upstream y recarga una vez. Mientras se apaga la versión anterior el alias resuelve a las dos; una conexión que la anterior rechaza pasa a la nueva, y Caddy reintenta 15 s. `app health`, `logs` y la TUI resuelven el alias al color que corre.
 
 Si algo falla antes del paso 5, el contenedor nuevo se elimina, la versión anterior sigue sirviendo y el comando termina con error (el job de CI queda en rojo). Hay un lock por app: dos deploys simultáneos de la misma app no se pisan.
 

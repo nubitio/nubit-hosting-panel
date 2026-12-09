@@ -69,7 +69,7 @@ pub fn run(
     let _lock = DeployLock::acquire(&cfg.data_dir.join("locks"), app_id)?;
     // Releer la app con el lock tomado: otro deploy pudo cambiar su upstream.
     let app = load_app(store, app_id)?;
-    let plan = plan_containers(&app);
+    let plan = plan_containers(&app, docker::active_color(&container_base(&app)));
     let record = store.start_deploy(&app.id, image_ref, &plan.next, &opts.actor)?;
     println!(
         "deploy {}/{} -> {} ({})",
@@ -169,11 +169,20 @@ fn execute(
         return Err(err);
     }
 
-    println!("→ cambiando Caddy a {}", plan.next);
-    let new_upstream = format!("{}:{}", plan.next, target.port);
-    if let Err(err) = switch_upstream(cfg, store, app, &new_upstream) {
+    println!("→ pasando el tráfico a {}", plan.next);
+    if let Err(err) = take_live_alias(cfg, app, &plan.next) {
         let _ = remove_container(&plan.next);
         return Err(err);
+    }
+    // Caddy apunta siempre al alias: solo se recarga la primera vez (o si la
+    // app venía de otro upstream), así un deploy no corta handshakes TLS.
+    let live = format!("{}:{}", live_alias(app), target.port);
+    if app.upstream != live {
+        println!("  Caddy pasa a {live} (una sola vez)");
+        if let Err(err) = switch_upstream(cfg, store, app, &live) {
+            let _ = remove_container(&plan.next);
+            return Err(err);
+        }
     }
     *switched = true;
 
@@ -208,6 +217,27 @@ fn execute(
 
 fn container_base(app: &App) -> String {
     format!("{}_{}", app.client_slug, app.slug)
+}
+
+/// Nombre estable de la web activa en la red de Caddy.
+fn live_alias(app: &App) -> String {
+    format!("{}_live", container_base(app))
+}
+
+/// Reconecta la web nueva a la red de Caddy con el alias estable. Hasta que se
+/// detiene la anterior, el alias resuelve a las dos (ambas ya pasaron el
+/// health check); una conexión rechazada por la que se apaga pasa a la otra.
+fn take_live_alias(cfg: &Config, app: &App, name: &str) -> Result<()> {
+    docker_quiet(&["network", "disconnect", &cfg.deploy_network, name])?;
+    docker_quiet(&[
+        "network",
+        "connect",
+        "--alias",
+        &live_alias(app),
+        &cfg.deploy_network,
+        name,
+    ])
+    .wrap_err("no se pudo conectar la web nueva con el alias estable")
 }
 
 pub fn role_container(app: &App, role: &str) -> String {
@@ -427,11 +457,17 @@ struct Plan {
     current: Current,
 }
 
-fn plan_containers(app: &App) -> Plan {
+/// `active` es el color que corre hoy (ver `docker::active_color`); cuenta
+/// cuando Caddy ya apunta al alias estable.
+fn plan_containers(app: &App, active: Option<String>) -> Plan {
     let base = container_base(app);
     let blue = format!("{base}_blue");
     let green = format!("{base}_green");
-    match docker::container_name_from_upstream(&app.upstream) {
+    let serving = match docker::container_name_from_upstream(&app.upstream) {
+        Some(c) if c == live_alias(app) => active,
+        other => other,
+    };
+    match serving {
         Some(c) if c == blue => Plan {
             next: green,
             current: Current::Ours(blue),
@@ -1579,19 +1615,30 @@ mod tests {
 
     #[test]
     fn plan_alternates_colors_and_leaves_foreign_containers_alone() {
-        let plan = plan_containers(&app("nubit_web_blue:8080"));
+        let plan = plan_containers(&app("nubit_web_blue:8080"), None);
         assert_eq!(plan.next, "nubit_web_green");
         assert_eq!(plan.current, Current::Ours("nubit_web_blue".into()));
 
-        let plan = plan_containers(&app("nubit_web_green:8080"));
+        let plan = plan_containers(&app("nubit_web_green:8080"), None);
         assert_eq!(plan.next, "nubit_web_blue");
 
-        let plan = plan_containers(&app("tomcat_nubit:8080"));
+        let plan = plan_containers(&app("tomcat_nubit:8080"), None);
         assert_eq!(plan.next, "nubit_web_blue");
         assert_eq!(plan.current, Current::Foreign("tomcat_nubit".into()));
 
-        let plan = plan_containers(&app("https://api.example.com"));
+        let plan = plan_containers(&app("https://api.example.com"), None);
         assert_eq!(plan.current, Current::None);
+
+        // Caddy en el alias estable: manda el color que corre.
+        let plan = plan_containers(&app("nubit_web_live:8080"), Some("nubit_web_green".into()));
+        assert_eq!(plan.next, "nubit_web_blue");
+        assert_eq!(plan.current, Current::Ours("nubit_web_green".into()));
+        let plan = plan_containers(&app("nubit_web_live:8080"), None);
+        assert_eq!(plan.next, "nubit_web_blue");
+        assert_eq!(plan.current, Current::None);
+        // Fuera del alias, el color que corre no cambia el plan.
+        let plan = plan_containers(&app("nubit_web_blue:8080"), Some("nubit_web_green".into()));
+        assert_eq!(plan.current, Current::Ours("nubit_web_blue".into()));
     }
 
     #[test]
