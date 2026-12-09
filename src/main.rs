@@ -1801,7 +1801,7 @@ impl HealthCheck {
 fn app_health(cfg: &Config, store: &Store, app: &HostingApp) -> Result<Vec<HealthCheck>> {
     let mut checks = Vec::new();
 
-    checks.push(match docker::container_name_from_upstream(&app.upstream) {
+    checks.push(match docker::app_container(&app.upstream) {
         Some(container) => docker_container_health(&container),
         None => HealthCheck::ok("container", "upstream externo/no Docker"),
     });
@@ -1987,7 +1987,7 @@ fn find_app(store: &Store, client: &str, slug: &str) -> Result<HostingApp> {
 }
 
 fn container_for_app(app: &HostingApp) -> Result<String> {
-    docker::container_name_from_upstream(&app.upstream).ok_or_else(|| {
+    docker::app_container(&app.upstream).ok_or_else(|| {
         color_eyre::eyre::eyre!(
             "app {}/{} no apunta a contenedor local: {}",
             app.client_slug,
