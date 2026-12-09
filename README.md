@@ -193,6 +193,25 @@ hostingctl deploy setup vinka web \
 - La app corre en la red `deploy_network` (por defecto `hosting`), la misma que Caddy.
 - Si la app hoy la sirve otro contenedor (p. ej. un stack de Portainer), el primer deploy toma el tráfico y deja el anterior corriendo: detenlo tú cuando confirmes.
 
+### Apps en una ruta de otro sitio
+
+Si la app vive en una ruta de un sitio que se mantiene a mano en el Caddyfile (p. ej. `nubit.io/vinka`), regístrala con esa ruta como dominio:
+
+```sh
+hostingctl app add nubit vinka-landing --domain nubit.io/vinka --upstream vinka-landing:80
+```
+
+hostingctl no genera un bloque de sitio para ella, sino un snippet con su proxy (con los reintentos de 15 s), y el Caddyfile lo usa donde corresponde:
+
+```caddy
+@vinka path /vinka /vinka/*
+handle @vinka {
+  import hostingctl_upstream_nubit_vinka-landing
+}
+```
+
+Cabeceras, orden de rutas y el resto del sitio siguen en el Caddyfile; los deploys solo cambian el upstream del snippet. La página de actualización (`hostingctl_resilience`) es por sitio: agrégala con `import hostingctl_resilience` en el bloque del dominio si la quieres ahí.
+
 ### Autorizar a GitHub Actions
 
 ```sh

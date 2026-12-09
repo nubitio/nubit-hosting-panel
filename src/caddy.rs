@@ -12,6 +12,18 @@ pub fn render_block(apps: &[App], aliases: &[DomainAlias]) -> String {
     out.push_str("# This file is managed by hostingctl. Do not edit manually.\n\n");
     out.push_str(RESILIENCE_SNIPPET);
     for app in apps {
+        if let Some(snippet) = upstream_snippet_name(app) {
+            // Ruta dentro de un sitio escrito a mano (p. ej. nubit.io/vinka): solo se
+            // genera el proxy; el Caddyfile lo usa con `import <snippet>`.
+            out.push_str(&format!(
+                "# client: {client} app: {slug} route: {domain}\n# Úsalo en el Caddyfile con: import {snippet}\n({snippet}) {{\n{proxy}\n}}\n\n",
+                client = app.client_slug,
+                slug = app.slug,
+                domain = app.domain,
+                proxy = render_proxy(&app.upstream),
+            ));
+            continue;
+        }
         let (redirect_aliases, proxy_aliases): (Vec<&DomainAlias>, Vec<&DomainAlias>) = aliases
             .iter()
             .filter(|a| a.app_id == app.id)
@@ -44,6 +56,14 @@ pub fn render_block(apps: &[App], aliases: &[DomainAlias]) -> String {
         ));
     }
     out
+}
+
+/// Apps con una ruta en `domain` (p. ej. `nubit.io/vinka`) no tienen bloque de sitio
+/// propio: comparten el de su dominio, que se mantiene a mano en el Caddyfile.
+pub fn upstream_snippet_name(app: &App) -> Option<String> {
+    app.domain
+        .contains('/')
+        .then(|| format!("hostingctl_upstream_{}_{}", app.client_slug, app.slug))
 }
 
 fn is_www_alias_for(alias: &str, canonical: &str) -> bool {
@@ -368,6 +388,37 @@ mod tests {
         );
 
         assert_eq!(rendered.matches("import hostingctl_resilience").count(), 1);
+    }
+
+    #[test]
+    fn render_block_turns_path_apps_into_importable_snippets() {
+        let app = App {
+            id: "app-1".into(),
+            client_slug: "nubit".into(),
+            slug: "vinka-landing".into(),
+            domain: "nubit.io/vinka".into(),
+            upstream: "nubit_vinka-landing_blue:80".into(),
+            notes: None,
+            created_at: Utc::now(),
+        };
+        let rendered = render_block(
+            std::slice::from_ref(&app),
+            &[DomainAlias {
+                id: "alias-1".into(),
+                app_id: app.id.clone(),
+                domain: "www.nubit.io/vinka".into(),
+                created_at: Utc::now(),
+            }],
+        );
+
+        assert!(rendered.contains(
+            "(hostingctl_upstream_nubit_vinka-landing) {\n  reverse_proxy nubit_vinka-landing_blue:80 {"
+        ));
+        assert!(rendered.contains("lb_try_duration 15s"));
+        assert!(rendered.contains("route: nubit.io/vinka"));
+        // Ni bloque de sitio ni redirecciones para la ruta.
+        assert!(!rendered.contains("nubit.io/vinka {"));
+        assert!(!rendered.contains("www.nubit.io/vinka {"));
     }
 
     #[test]
