@@ -570,7 +570,9 @@ fn run_args(
     // en estas últimas, con sus alias.
     args.push("--network".into());
     args.push(cfg.deploy_network.clone());
-    for network in &target.networks {
+    // Una red del stack igual a la de Caddy (p. ej. para que los roles lleguen a
+    // una base compartida) ya está arriba: la web no se une dos veces.
+    for network in target.networks.iter().filter(|n| **n != cfg.deploy_network) {
         args.push("--network".into());
         if target.aliases.is_empty() {
             args.push(network.clone());
@@ -1424,6 +1426,25 @@ mod tests {
             .filter(|w| w[0] == flag)
             .map(|w| w[1].as_str())
             .collect()
+    }
+
+    #[test]
+    fn caddy_network_listed_for_the_roles_is_joined_once_by_the_web() {
+        let dir = std::env::temp_dir().join(format!("hostingctl-net-{}", uuid::Uuid::new_v4()));
+        let cfg = config(&dir);
+        let mut t = target(&["lency_default", "hosting"]);
+        t.aliases = vec!["web".into()];
+        let args = run_args(&cfg, &app("x:80"), &t, "nubit_web_blue", "img:1");
+        assert_eq!(
+            flag_values(&args, "--network"),
+            vec!["hosting", "name=lency_default,alias=web"]
+        );
+        let worker = role("worker", RoleKind::Worker);
+        let args = role_args(&cfg, &app("x:80"), &t, &worker, "nubit_web_worker", "img:1");
+        assert_eq!(
+            flag_values(&args, "--network"),
+            vec!["lency_default", "hosting"]
+        );
     }
 
     #[test]
