@@ -12,6 +12,49 @@ pub struct DomainAlias {
     pub created_at: DateTime<Utc>,
 }
 
+/// Cómo desplegar una app como contenedor propio de hostingctl (blue/green).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployTarget {
+    pub app_id: String,
+    /// Repositorio de la imagen sin tag ni digest, p. ej. `ghcr.io/nubitio/vinka`.
+    pub image: String,
+    /// Puerto en el que escucha la app dentro del contenedor.
+    pub port: u16,
+    /// Ruta HTTP que debe responder 2xx antes de recibir tráfico.
+    pub health_path: Option<String>,
+    pub health_timeout_secs: u64,
+    /// Volúmenes `origen:destino[:ro]` pasados a `docker run -v`.
+    pub volumes: Vec<String>,
+    /// Límite de memoria para `docker run --memory`, p. ej. `512m`.
+    pub memory: Option<String>,
+    /// Respaldar las bases de la app antes de pasarle tráfico a la versión nueva.
+    pub backup_db: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Deploy {
+    pub id: String,
+    pub app_id: String,
+    pub image_ref: String,
+    pub container: String,
+    pub status: String,
+    pub actor: String,
+    pub message: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployKey {
+    pub id: String,
+    pub name: String,
+    pub public_key: String,
+    /// Apps (`cliente/app`) que esta clave puede desplegar.
+    pub apps: Vec<String>,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Client {
     pub id: String,
@@ -165,6 +208,46 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE clients ADD COLUMN notes TEXT;
     ALTER TABLE apps ADD COLUMN notes TEXT;
+    "#,
+    // v6 — deploys blue/green, historial y claves de deploy por app
+    r#"
+    CREATE TABLE IF NOT EXISTS deploy_targets (
+        app_id TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+        image TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        health_path TEXT,
+        health_timeout_secs INTEGER NOT NULL DEFAULT 120,
+        volumes TEXT NOT NULL DEFAULT '[]',
+        memory TEXT,
+        backup_db INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS deploys (
+        id TEXT PRIMARY KEY,
+        app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        image_ref TEXT NOT NULL,
+        container TEXT NOT NULL,
+        status TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        message TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS deploys_app_started ON deploys(app_id, started_at);
+
+    CREATE TABLE IF NOT EXISTS deploy_keys (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        public_key TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS deploy_key_apps (
+        key_id TEXT NOT NULL REFERENCES deploy_keys(id) ON DELETE CASCADE,
+        app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        PRIMARY KEY (key_id, app_id)
+    );
     "#,
 ];
 
@@ -737,6 +820,202 @@ impl Store {
     }
 }
 
+impl Store {
+    pub fn upsert_deploy_target(&self, target: &DeployTarget) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO deploy_targets (app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(app_id) DO UPDATE SET image = excluded.image, port = excluded.port,
+                health_path = excluded.health_path, health_timeout_secs = excluded.health_timeout_secs,
+                volumes = excluded.volumes, memory = excluded.memory, backup_db = excluded.backup_db",
+            params![
+                target.app_id,
+                target.image,
+                target.port,
+                target.health_path,
+                target.health_timeout_secs as i64,
+                serde_json::to_string(&target.volumes)?,
+                target.memory,
+                target.backup_db,
+                target.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn deploy_target(&self, app_id: &str) -> Result<Option<DeployTarget>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at
+             FROM deploy_targets WHERE app_id = ?1",
+        )?;
+        let mut rows = stmt.query_map([app_id], |row| {
+            let volumes: String = row.get(5)?;
+            Ok(DeployTarget {
+                app_id: row.get(0)?,
+                image: row.get(1)?,
+                port: row.get(2)?,
+                health_path: row.get(3)?,
+                health_timeout_secs: row.get::<_, i64>(4)?.max(1) as u64,
+                volumes: serde_json::from_str(&volumes).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        5,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?,
+                memory: row.get(6)?,
+                backup_db: row.get(7)?,
+                created_at: parse_dt(row.get::<_, String>(8)?)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    pub fn start_deploy(
+        &self,
+        app_id: &str,
+        image_ref: &str,
+        container: &str,
+        actor: &str,
+    ) -> Result<Deploy> {
+        let deploy = Deploy {
+            id: Uuid::new_v4().to_string(),
+            app_id: app_id.to_string(),
+            image_ref: image_ref.to_string(),
+            container: container.to_string(),
+            status: "running".to_string(),
+            actor: actor.to_string(),
+            message: None,
+            started_at: Utc::now(),
+            finished_at: None,
+        };
+        self.conn.execute(
+            "INSERT INTO deploys (id, app_id, image_ref, container, status, actor, started_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                deploy.id,
+                deploy.app_id,
+                deploy.image_ref,
+                deploy.container,
+                deploy.status,
+                deploy.actor,
+                deploy.started_at.to_rfc3339()
+            ],
+        )?;
+        Ok(deploy)
+    }
+
+    pub fn finish_deploy(&self, id: &str, status: &str, message: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE deploys SET status = ?1, message = ?2, finished_at = ?3 WHERE id = ?4",
+            params![status, message, Utc::now().to_rfc3339(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Deploys de la app, del más reciente al más antiguo.
+    pub fn list_deploys(&self, app_id: &str, limit: usize) -> Result<Vec<Deploy>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, app_id, image_ref, container, status, actor, message, started_at, finished_at
+             FROM deploys WHERE app_id = ?1 ORDER BY started_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![app_id, limit as i64], |row| {
+            Ok(Deploy {
+                id: row.get(0)?,
+                app_id: row.get(1)?,
+                image_ref: row.get(2)?,
+                container: row.get(3)?,
+                status: row.get(4)?,
+                actor: row.get(5)?,
+                message: row.get(6)?,
+                started_at: parse_dt(row.get::<_, String>(7)?)?,
+                finished_at: row.get::<_, Option<String>>(8)?.map(parse_dt).transpose()?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Crea o reemplaza una clave de deploy y las apps que puede desplegar.
+    pub fn put_deploy_key(&self, name: &str, public_key: &str, app_ids: &[String]) -> Result<()> {
+        validate_slug(name)?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM deploy_keys WHERE name = ?1", [name])?;
+        let id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO deploy_keys (id, name, public_key, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, public_key, Utc::now().to_rfc3339()],
+        )?;
+        for app_id in app_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO deploy_key_apps (key_id, app_id) VALUES (?1, ?2)",
+                params![id, app_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_deploy_key(&self, name: &str) -> Result<()> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM deploy_keys WHERE name = ?1", [name])?;
+        if changed == 0 {
+            bail!("clave de deploy no encontrada: {}", name);
+        }
+        Ok(())
+    }
+
+    pub fn list_deploy_keys(&self) -> Result<Vec<DeployKey>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, name, public_key, created_at FROM deploy_keys ORDER BY name")?;
+        let keys = stmt
+            .query_map([], |row| {
+                Ok(DeployKey {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    public_key: row.get(2)?,
+                    apps: Vec::new(),
+                    created_at: parse_dt(row.get::<_, String>(3)?)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut apps_stmt = self.conn.prepare(
+            "SELECT c.slug || '/' || a.slug FROM deploy_key_apps k
+             JOIN apps a ON a.id = k.app_id JOIN clients c ON c.id = a.client_id
+             WHERE k.key_id = ?1 ORDER BY 1",
+        )?;
+        keys.into_iter()
+            .map(|mut key| {
+                key.apps = apps_stmt
+                    .query_map([&key.id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(key)
+            })
+            .collect()
+    }
+
+    pub fn deploy_key_allows(&self, key_name: &str, app_id: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM deploy_key_apps k JOIN deploy_keys d ON d.id = k.key_id
+             WHERE d.name = ?1 AND k.app_id = ?2",
+            params![key_name, app_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn set_app_upstream(&self, app_id: &str, upstream: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE apps SET upstream = ?1 WHERE id = ?2",
+            params![upstream, app_id],
+        )?;
+        if changed == 0 {
+            bail!("app no encontrada: {}", app_id);
+        }
+        Ok(())
+    }
+}
+
 pub fn validate_slug(value: &str) -> Result<()> {
     let ok = !value.is_empty()
         && value.len() <= 64
@@ -867,6 +1146,74 @@ mod tests {
         assert_eq!(grant.client_slug, "target");
         assert_eq!(grant.app_slug.as_deref(), Some("web"));
         assert_eq!(grant.env, "staging");
+    }
+
+    #[test]
+    fn deploy_keys_only_allow_granted_apps() {
+        let path = tempfile();
+        let store = Store::open(&path).unwrap();
+        store.add_client("nubit", "Nubit", None).unwrap();
+        let web = store
+            .add_app("nubit", "web", "web.example.com", "web:80")
+            .unwrap();
+        let api = store
+            .add_app("nubit", "api", "api.example.com", "api:80")
+            .unwrap();
+
+        store
+            .put_deploy_key("gha-web", "ssh-ed25519 AAAA", std::slice::from_ref(&web.id))
+            .unwrap();
+
+        assert!(store.deploy_key_allows("gha-web", &web.id).unwrap());
+        assert!(!store.deploy_key_allows("gha-web", &api.id).unwrap());
+        assert!(!store.deploy_key_allows("other", &web.id).unwrap());
+        assert_eq!(store.list_deploy_keys().unwrap()[0].apps, vec!["nubit/web"]);
+
+        // Reemplazar la clave reemplaza también sus permisos.
+        store
+            .put_deploy_key("gha-web", "ssh-ed25519 BBBB", std::slice::from_ref(&api.id))
+            .unwrap();
+        assert!(!store.deploy_key_allows("gha-web", &web.id).unwrap());
+        assert!(store.deploy_key_allows("gha-web", &api.id).unwrap());
+    }
+
+    #[test]
+    fn deploy_target_round_trips_and_history_is_newest_first() {
+        let path = tempfile();
+        let store = Store::open(&path).unwrap();
+        store.add_client("nubit", "Nubit", None).unwrap();
+        let app = store
+            .add_app("nubit", "web", "web.example.com", "web:80")
+            .unwrap();
+        store
+            .upsert_deploy_target(&DeployTarget {
+                app_id: app.id.clone(),
+                image: "ghcr.io/nubitio/web".into(),
+                port: 8080,
+                health_path: Some("/health".into()),
+                health_timeout_secs: 60,
+                volumes: vec!["/srv/web:/data".into()],
+                memory: Some("512m".into()),
+                backup_db: true,
+                created_at: Utc::now(),
+            })
+            .unwrap();
+        let target = store.deploy_target(&app.id).unwrap().unwrap();
+        assert_eq!(target.port, 8080);
+        assert_eq!(target.volumes, vec!["/srv/web:/data"]);
+        assert!(target.backup_db);
+
+        let first = store
+            .start_deploy(&app.id, "img:1", "c_blue", "me")
+            .unwrap();
+        store.finish_deploy(&first.id, "succeeded", None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store
+            .start_deploy(&app.id, "img:2", "c_green", "me")
+            .unwrap();
+        let history = store.list_deploys(&app.id, 10).unwrap();
+        assert_eq!(history[0].image_ref, "img:2");
+        assert_eq!(history[1].status, "succeeded");
     }
 
     fn tempfile() -> std::path::PathBuf {

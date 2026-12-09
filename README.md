@@ -19,6 +19,7 @@
 - Credenciales DB por env var o `config.toml`; env var tiene prioridad.
 - MariaDB/MySQL: crear databases, crear usuarios, grants, provision, reset password, backup y restore local.
 - `status` y `doctor` para diagnóstico del VPS.
+- Deploys blue/green sin downtime desde CI (`deploy`), con historial, rollback y claves SSH limitadas por app.
 - CI con `cargo fmt --check`, `cargo clippy` y `cargo test`.
 - GitHub Actions release Linux-only con artefactos `.tar.gz`, checksums e `install.sh`.
 
@@ -161,6 +162,92 @@ El backup genera `.sql.gz` en:
 ```txt
 ./backups/{server}/{database}/{timestamp}.sql.gz
 ```
+
+## Deploys desde CI
+
+`hostingctl deploy` corre cada app en un contenedor propio y la actualiza sin cortar el tráfico:
+
+1. Descarga la imagen (con un token de un solo uso si el registro es privado).
+2. Si la app tiene `--backup-db`, respalda sus bases.
+3. Arranca la versión nueva al lado de la actual (`<cliente>_<app>_blue` / `_green`).
+4. Espera a que `--health-path` responda 2xx, probando desde el contenedor de Caddy.
+5. Apunta Caddy al contenedor nuevo (reload sin cortar conexiones) y detiene el anterior.
+
+Si algo falla antes del paso 5, el contenedor nuevo se elimina, la versión anterior sigue sirviendo y el comando termina con error (el job de CI queda en rojo). Hay un lock por app: dos deploys simultáneos de la misma app no se pisan.
+
+### Configurar una app
+
+```sh
+hostingctl deploy setup vinka web \
+  --image ghcr.io/nubitio/vinka \
+  --port 8080 \
+  --health-path /health \
+  --memory 512m \
+  --backup-db
+```
+
+- Variables de entorno: `/opt/hosting/env/<cliente>/<app>.env` (`chmod 600`), configurable con `deploy_env_dir`.
+- Volúmenes: `--volume /opt/hosting/data/vinka:/app/var` (repetible).
+- Sin `--health-path` se usa el `HEALTHCHECK` de la imagen; sin ninguno de los dos, solo se verifica que el contenedor siga corriendo 5 s.
+- La app corre en la red `deploy_network` (por defecto `hosting`), la misma que Caddy.
+- Si la app hoy la sirve otro contenedor (p. ej. un stack de Portainer), el primer deploy toma el tráfico y deja el anterior corriendo: detenlo tú cuando confirmes.
+
+### Autorizar a GitHub Actions
+
+```sh
+ssh-keygen -t ed25519 -N '' -C gha-vinka -f gha-vinka
+hostingctl deploy key-add gha-vinka --public-key gha-vinka.pub --app vinka/web
+```
+
+La clave queda en `deploy_authorized_keys` (por defecto `/root/.ssh/authorized_keys`) con `restrict` y un comando forzado: solo puede pedir `deploy`, `rollback` o `history`, solo para las apps indicadas y solo con imágenes del repositorio configurado. Recomendado en `sshd_config`: `PermitRootLogin forced-commands-only`.
+
+Guarda la clave privada como secret `DEPLOY_SSH_KEY` del repo (u org) y la línea de `ssh-keyscan -t ed25519 <host>` como `VPS_KNOWN_HOST`.
+
+### Workflow
+
+```yaml
+name: deploy
+on:
+  push:
+    branches: [main]
+concurrency: deploy-${{ github.repository }}
+permissions:
+  contents: read
+  packages: write
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@<sha fijado>
+      - name: Build y push
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          IMAGE=ghcr.io/${{ github.repository }}:${{ github.sha }}
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "REF=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE")" >> "$GITHUB_ENV"
+      - name: Deploy
+        run: |
+          mkdir -p ~/.ssh
+          install -m 600 /dev/stdin ~/.ssh/id_ed25519 <<< "${{ secrets.DEPLOY_SSH_KEY }}"
+          echo "${{ secrets.VPS_KNOWN_HOST }}" >> ~/.ssh/known_hosts
+          echo "${{ secrets.GITHUB_TOKEN }}" | ssh root@${{ secrets.VPS_HOST }} \
+            "deploy vinka web $REF --registry-user ${{ github.actor }} --token-stdin"
+```
+
+El `GITHUB_TOKEN` del job sirve para descargar la imagen privada del mismo repo y vence al terminar el job; hostingctl lo usa solo para ese pull, en una config de Docker temporal, y no lo guarda. Funciona igual con repos de otras cuentas u organizaciones, cada una con su propia clave de deploy.
+
+### Operar
+
+```sh
+hostingctl deploy history vinka web           # config, contenedor activo y últimos deploys
+hostingctl deploy rollback vinka web          # vuelve a la imagen exitosa anterior
+hostingctl deploy run vinka web ghcr.io/nubitio/vinka:<tag>
+hostingctl deploy key-list
+hostingctl deploy key-delete gha-vinka --yes
+```
+
+El rollback usa la copia local de la imagen si el registro pide credenciales; con un digest no necesita el registro. Ojo: un rollback restaura el código, no los datos. Si la versión nueva migró la base, usa el backup de `--backup-db` o escribe migraciones compatibles con la versión anterior.
 
 ## Export/import metadata
 

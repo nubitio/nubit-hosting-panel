@@ -2,6 +2,7 @@ mod backup;
 mod caddy;
 mod config;
 mod db;
+mod deploy;
 mod docker;
 mod doctor;
 mod export;
@@ -56,6 +57,14 @@ enum Command {
     Db(DbCommand),
     /// Provisionar WordPress en Docker Compose
     Wp(WpCommand),
+    /// Deploys blue/green de apps en contenedores, historial, rollback y claves de CI
+    Deploy(DeployCommand),
+    /// Entrada para claves de deploy SSH (comando forzado en authorized_keys)
+    #[command(hide = true)]
+    DeploySsh {
+        #[arg(long)]
+        key: String,
+    },
     /// Exportar metadata del panel en JSON
     Export {
         #[arg(long, default_value = "hostingctl-export.json")]
@@ -75,6 +84,84 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Args)]
+struct DeployCommand {
+    #[command(subcommand)]
+    command: DeploySubcommand,
+}
+
+#[derive(Subcommand)]
+enum DeploySubcommand {
+    /// Configurar cómo se despliega una app (crea o reemplaza)
+    Setup {
+        client: String,
+        slug: String,
+        /// Repositorio sin tag, p. ej. ghcr.io/nubitio/vinka
+        #[arg(long)]
+        image: String,
+        /// Puerto de la app dentro del contenedor
+        #[arg(long)]
+        port: u16,
+        /// Ruta que debe responder 2xx antes de recibir tráfico, p. ej. /health
+        #[arg(long)]
+        health_path: Option<String>,
+        #[arg(long, default_value_t = 120)]
+        health_timeout: u64,
+        /// Volumen `origen:destino[:ro]`; repetible
+        #[arg(long = "volume")]
+        volumes: Vec<String>,
+        /// Límite de memoria, p. ej. 512m
+        #[arg(long)]
+        memory: Option<String>,
+        /// Respaldar las bases de la app antes de arrancar la versión nueva
+        #[arg(long)]
+        backup_db: bool,
+    },
+    /// Desplegar una imagen (`<repo>:<tag>` o `<repo>@sha256:...`)
+    Run {
+        client: String,
+        slug: String,
+        image_ref: String,
+        #[arg(long)]
+        registry_user: Option<String>,
+        /// Leer el token del registro desde stdin (no se guarda)
+        #[arg(long)]
+        token_stdin: bool,
+    },
+    /// Volver a la imagen exitosa anterior
+    Rollback {
+        client: String,
+        slug: String,
+        #[arg(long)]
+        registry_user: Option<String>,
+        #[arg(long)]
+        token_stdin: bool,
+    },
+    /// Mostrar configuración y últimos deploys de una app
+    History {
+        client: String,
+        slug: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    /// Autorizar una clave SSH (p. ej. de GitHub Actions) a desplegar ciertas apps
+    KeyAdd {
+        name: String,
+        /// Línea de la clave pública o ruta a un archivo .pub
+        #[arg(long)]
+        public_key: String,
+        /// App `cliente/app` que puede desplegar; repetible
+        #[arg(long = "app", required = true)]
+        apps: Vec<String>,
+    },
+    KeyList,
+    KeyDelete {
+        name: String,
         #[arg(long)]
         yes: bool,
     },
@@ -1123,6 +1210,145 @@ fn main() -> Result<()> {
                 println!("✓ timer desinstalado");
             }
         },
+        Command::DeploySsh { key } => deploy::serve_ssh(&cfg, &store, &key)?,
+        Command::Deploy(cmd) => match cmd.command {
+            DeploySubcommand::Setup {
+                client,
+                slug,
+                image,
+                port,
+                health_path,
+                health_timeout,
+                volumes,
+                memory,
+                backup_db,
+            } => {
+                let app = find_app(&store, &client, &slug)?;
+                deploy::validate_image_repo(&image)?;
+                if let Some(path) = &health_path
+                    && (!path.starts_with('/') || path.chars().any(char::is_whitespace))
+                {
+                    bail!("--health-path debe empezar con / y no tener espacios");
+                }
+                for volume in &volumes {
+                    if !volume.contains(':') || volume.chars().any(char::is_whitespace) {
+                        bail!("volumen inválido `{volume}`; usa origen:destino[:ro]");
+                    }
+                }
+                if let Some(memory) = &memory
+                    && !memory.chars().all(|c| c.is_ascii_alphanumeric())
+                {
+                    bail!("--memory inválido `{memory}`; p. ej. 512m o 1g");
+                }
+                store.upsert_deploy_target(&store::DeployTarget {
+                    app_id: app.id.clone(),
+                    image,
+                    port,
+                    health_path,
+                    health_timeout_secs: health_timeout,
+                    volumes,
+                    memory,
+                    backup_db,
+                    created_at: chrono::Utc::now(),
+                })?;
+                println!("deploy configurado: {}/{}", client, slug);
+                println!(
+                    "env:  {}/{}/{}.env (opcional, chmod 600)",
+                    cfg.deploy_env_dir.display(),
+                    client,
+                    slug
+                );
+            }
+            DeploySubcommand::Run {
+                client,
+                slug,
+                image_ref,
+                registry_user,
+                token_stdin,
+            } => {
+                let app = find_app(&store, &client, &slug)?;
+                let opts = deploy::Options {
+                    actor: local_actor(),
+                    registry: deploy::read_registry_auth(registry_user, token_stdin)?,
+                };
+                deploy::run(&cfg, &store, &app.id, &image_ref, &opts)?;
+            }
+            DeploySubcommand::Rollback {
+                client,
+                slug,
+                registry_user,
+                token_stdin,
+            } => {
+                let app = find_app(&store, &client, &slug)?;
+                let opts = deploy::Options {
+                    actor: local_actor(),
+                    registry: deploy::read_registry_auth(registry_user, token_stdin)?,
+                };
+                deploy::rollback(&cfg, &store, &app.id, &opts)?;
+            }
+            DeploySubcommand::History {
+                client,
+                slug,
+                limit,
+            } => {
+                let app = find_app(&store, &client, &slug)?;
+                match store.deploy_target(&app.id)? {
+                    Some(t) => {
+                        println!("image:   {}", t.image);
+                        println!("port:    {}", t.port);
+                        println!(
+                            "health:  {} ({}s)",
+                            t.health_path
+                                .as_deref()
+                                .unwrap_or("(running / HEALTHCHECK)"),
+                            t.health_timeout_secs
+                        );
+                        println!("serving: {}", app.upstream);
+                        println!();
+                    }
+                    None => println!("sin deploy configurado\n"),
+                }
+                deploy::print_history(&store, &app.id, limit)?;
+            }
+            DeploySubcommand::KeyAdd {
+                name,
+                public_key,
+                apps,
+            } => {
+                let raw = if Path::new(&public_key).is_file() {
+                    std::fs::read_to_string(&public_key)?
+                } else {
+                    public_key
+                };
+                let public_key = deploy::normalize_public_key(&raw)?;
+                let mut app_ids = Vec::new();
+                for reference in &apps {
+                    let (client, slug) = reference
+                        .split_once('/')
+                        .ok_or_else(|| color_eyre::eyre::eyre!("usa cliente/app: {reference}"))?;
+                    app_ids.push(find_app(&store, client, slug)?.id);
+                }
+                store.put_deploy_key(&name, &public_key, &app_ids)?;
+                deploy::sync_authorized_keys(&cfg, &store)?;
+                println!(
+                    "clave {} autorizada para {} en {}",
+                    name,
+                    apps.join(", "),
+                    cfg.deploy_authorized_keys.display()
+                );
+            }
+            DeploySubcommand::KeyList => {
+                for key in store.list_deploy_keys()? {
+                    println!("{}\t{}\t{}", key.name, key.apps.join(","), key.public_key);
+                }
+            }
+            DeploySubcommand::KeyDelete { name, yes } => {
+                require_yes(yes, "deploy key-delete")?;
+                store.delete_deploy_key(&name)?;
+                deploy::sync_authorized_keys(&cfg, &store)?;
+                println!("clave {} eliminada", name);
+            }
+        },
         Command::Wp(cmd) => match cmd.command {
             WpSubcommand::Provision {
                 client,
@@ -1503,6 +1729,13 @@ fn generate_password() -> String {
 
 fn print_secret(password: &str) {
     println!("password (mostrar una sola vez): {}", password);
+}
+
+fn local_actor() -> String {
+    std::env::var("SUDO_USER")
+        .or_else(|_| std::env::var("USER"))
+        .map(|user| format!("local:{user}"))
+        .unwrap_or_else(|_| "local".to_string())
 }
 
 fn require_yes(yes: bool, action: &str) -> Result<()> {

@@ -1,0 +1,1139 @@
+//! Deploys blue/green de apps en contenedores propios de hostingctl.
+//!
+//! Cada app tiene dos nombres de contenedor posibles, `<cliente>_<app>_blue` y
+//! `<cliente>_<app>_green`. Un deploy arranca la imagen nueva en el color libre,
+//! espera su health check, apunta Caddy al contenedor nuevo y recién entonces
+//! detiene el anterior. Si algo falla antes del cambio de Caddy, el contenedor
+//! nuevo se elimina y la versión anterior sigue sirviendo.
+
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use clap::{Parser, Subcommand};
+use color_eyre::eyre::{Context, Result, bail, eyre};
+
+use crate::{
+    backup, caddy,
+    config::Config,
+    docker,
+    store::{App, DeployKey, DeployTarget, Store},
+};
+
+/// Label que marca un contenedor como propio de hostingctl; su valor es el id de la app.
+const OWNER_LABEL: &str = "io.nubit.hostingctl.app";
+/// Tiempo que el contenedor debe seguir corriendo cuando no hay health check.
+const STABLE_WITHOUT_HEALTHCHECK: Duration = Duration::from_secs(5);
+/// Margen para que terminen las peticiones en curso antes de detener la versión anterior.
+const DRAIN: Duration = Duration::from_secs(3);
+
+pub struct RegistryAuth {
+    pub username: String,
+    pub token: String,
+}
+
+pub struct Options {
+    /// Quién lanzó el deploy, para el historial.
+    pub actor: String,
+    /// Credencial de un solo uso para descargar la imagen; nunca se guarda.
+    pub registry: Option<RegistryAuth>,
+}
+
+// ---------------------------------------------------------------------------
+// Deploy y rollback
+// ---------------------------------------------------------------------------
+
+pub fn run(
+    cfg: &Config,
+    store: &Store,
+    app_id: &str,
+    image_ref: &str,
+    opts: &Options,
+) -> Result<()> {
+    let target = load_target(store, app_id)?;
+    validate_image_ref(&target.image, image_ref)?;
+
+    let _lock = DeployLock::acquire(&cfg.data_dir.join("locks"), app_id)?;
+    // Releer la app con el lock tomado: otro deploy pudo cambiar su upstream.
+    let app = load_app(store, app_id)?;
+    let plan = plan_containers(&app);
+    let record = store.start_deploy(&app.id, image_ref, &plan.next, &opts.actor)?;
+    println!(
+        "deploy {}/{} -> {} ({})",
+        app.client_slug, app.slug, image_ref, plan.next
+    );
+
+    match execute(cfg, store, &app, &target, &plan, image_ref, opts) {
+        Ok(()) => {
+            store.finish_deploy(&record.id, "succeeded", None)?;
+            println!("✓ deploy listo: {} sirve {}", plan.next, image_ref);
+            Ok(())
+        }
+        Err(err) => {
+            store.finish_deploy(&record.id, "failed", Some(&format!("{err:#}")))?;
+            Err(err.wrap_err(format!("deploy fallido; {} sigue sirviendo", app.upstream)))
+        }
+    }
+}
+
+/// Vuelve a la imagen exitosa anterior a la que está sirviendo ahora.
+pub fn rollback(cfg: &Config, store: &Store, app_id: &str, opts: &Options) -> Result<()> {
+    let target = load_target(store, app_id)?;
+    let history = store.list_deploys(app_id, 100)?;
+    let previous = rollback_candidate(&history, &target.image)
+        .ok_or_else(|| eyre!("no hay un deploy exitoso anterior al que volver"))?;
+    println!("rollback a {}", previous);
+    run(cfg, store, app_id, &previous, opts)
+}
+
+/// Solo cuenta deploys de la imagen configurada hoy: si el repositorio cambió,
+/// los anteriores ya no son un rollback válido.
+fn rollback_candidate(history: &[crate::store::Deploy], image: &str) -> Option<String> {
+    let mut succeeded = history
+        .iter()
+        .filter(|d| d.status == "succeeded" && validate_image_ref(image, &d.image_ref).is_ok());
+    let current = succeeded.next()?;
+    succeeded
+        .find(|d| d.image_ref != current.image_ref)
+        .map(|d| d.image_ref.clone())
+}
+
+fn execute(
+    cfg: &Config,
+    store: &Store,
+    app: &App,
+    target: &DeployTarget,
+    plan: &Plan,
+    image_ref: &str,
+    opts: &Options,
+) -> Result<()> {
+    println!("→ descargando imagen");
+    ensure_image(cfg, image_ref, &target.image, opts.registry.as_ref())?;
+
+    if target.backup_db {
+        println!("→ respaldando bases de la app");
+        backup_app_databases(cfg, store, app)?;
+    }
+
+    println!("→ iniciando {}", plan.next);
+    if let Err(err) = start_and_check(cfg, app, target, &plan.next, image_ref) {
+        let _ = remove_container(&plan.next);
+        return Err(err);
+    }
+
+    println!("→ cambiando Caddy a {}", plan.next);
+    let new_upstream = format!("{}:{}", plan.next, target.port);
+    if let Err(err) = switch_upstream(cfg, store, app, &new_upstream) {
+        let _ = remove_container(&plan.next);
+        return Err(err);
+    }
+
+    // Desde aquí la versión nueva ya recibe tráfico: los errores solo se avisan.
+    match &plan.current {
+        Current::Ours(old) => {
+            thread::sleep(DRAIN);
+            println!("→ deteniendo {old}");
+            if let Err(err) = docker_quiet(&["stop", "-t", "30", old]) {
+                eprintln!("aviso: no se pudo detener {old}: {err:#}");
+            }
+        }
+        Current::Foreign(old) => println!(
+            "nota: {old} no lo gestiona hostingctl y sigue corriendo; detenlo (p. ej. su stack de Portainer) cuando confirmes el deploy"
+        ),
+        Current::None => {}
+    }
+    Ok(())
+}
+
+fn start_and_check(
+    cfg: &Config,
+    app: &App,
+    target: &DeployTarget,
+    name: &str,
+    image_ref: &str,
+) -> Result<()> {
+    remove_container(name)?;
+    docker::ensure_network(&cfg.deploy_network)?;
+    let args = run_args(cfg, app, target, name, image_ref);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    docker_quiet(&args).wrap_err("docker run falló")?;
+    println!("→ esperando health check");
+    wait_healthy(cfg, target, name)
+}
+
+fn switch_upstream(cfg: &Config, store: &Store, app: &App, upstream: &str) -> Result<()> {
+    store.set_app_upstream(&app.id, upstream)?;
+    let applied = caddy::apply(
+        cfg,
+        &store.list_apps()?,
+        &store.list_domain_aliases()?,
+        true,
+    );
+    if let Err(err) = applied {
+        store.set_app_upstream(&app.id, &app.upstream)?;
+        // `caddy::apply` solo restaura el archivo si falla la validación; si falló
+        // el reload, volver a escribir la config anterior.
+        let _ = caddy::apply(
+            cfg,
+            &store.list_apps()?,
+            &store.list_domain_aliases()?,
+            true,
+        );
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn load_target(store: &Store, app_id: &str) -> Result<DeployTarget> {
+    store
+        .deploy_target(app_id)?
+        .ok_or_else(|| eyre!("la app no tiene deploy configurado; usa `hostingctl deploy setup`"))
+}
+
+fn load_app(store: &Store, app_id: &str) -> Result<App> {
+    store
+        .list_apps()?
+        .into_iter()
+        .find(|a| a.id == app_id)
+        .ok_or_else(|| eyre!("app no encontrada: {app_id}"))
+}
+
+fn backup_app_databases(cfg: &Config, store: &Store, app: &App) -> Result<()> {
+    let grants: Vec<_> = store
+        .list_database_grants()?
+        .into_iter()
+        .filter(|g| {
+            g.client_slug == app.client_slug && g.app_slug.as_deref() == Some(app.slug.as_str())
+        })
+        .collect();
+    if grants.is_empty() {
+        bail!("backup_db está activo pero la app no tiene bases asociadas");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for grant in grants {
+        if !seen.insert((grant.server_name.clone(), grant.db_name.clone())) {
+            continue;
+        }
+        let server = store.db_server(&grant.server_name)?;
+        let path = backup::backup(cfg, &server, &grant.db_name, &cfg.backup_dir)
+            .wrap_err_with(|| format!("backup de {} falló", grant.db_name))?;
+        println!("  {} -> {}", grant.db_name, path.display());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Plan de contenedores
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq)]
+enum Current {
+    /// Ningún contenedor Docker detrás de la app (primer deploy o upstream externo).
+    None,
+    /// Uno de los colores de hostingctl: se detiene tras el cambio.
+    Ours(String),
+    /// Un contenedor ajeno (p. ej. de Portainer): no se toca.
+    Foreign(String),
+}
+
+#[derive(Debug)]
+struct Plan {
+    next: String,
+    current: Current,
+}
+
+fn plan_containers(app: &App) -> Plan {
+    let base = format!("{}_{}", app.client_slug, app.slug);
+    let blue = format!("{base}_blue");
+    let green = format!("{base}_green");
+    match docker::container_name_from_upstream(&app.upstream) {
+        Some(c) if c == blue => Plan {
+            next: green,
+            current: Current::Ours(blue),
+        },
+        Some(c) if c == green => Plan {
+            next: blue,
+            current: Current::Ours(green),
+        },
+        Some(c) => Plan {
+            next: blue,
+            current: Current::Foreign(c),
+        },
+        None => Plan {
+            next: blue,
+            current: Current::None,
+        },
+    }
+}
+
+fn env_file(cfg: &Config, app: &App) -> PathBuf {
+    cfg.deploy_env_dir
+        .join(&app.client_slug)
+        .join(format!("{}.env", app.slug))
+}
+
+fn run_args(
+    cfg: &Config,
+    app: &App,
+    target: &DeployTarget,
+    name: &str,
+    image_ref: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--network",
+        &cfg.deploy_network,
+        "--restart",
+        "unless-stopped",
+        "--log-opt",
+        "max-size=10m",
+        "--log-opt",
+        "max-file=3",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.push("--label".into());
+    args.push(format!("{OWNER_LABEL}={}", app.id));
+    if let Some(memory) = &target.memory {
+        args.push("--memory".into());
+        args.push(memory.clone());
+    }
+    let env = env_file(cfg, app);
+    if env.exists() {
+        args.push("--env-file".into());
+        args.push(env.display().to_string());
+    }
+    for volume in &target.volumes {
+        args.push("-v".into());
+        args.push(volume.clone());
+    }
+    args.push(image_ref.to_string());
+    args
+}
+
+// ---------------------------------------------------------------------------
+// Health check
+// ---------------------------------------------------------------------------
+
+fn wait_healthy(cfg: &Config, target: &DeployTarget, name: &str) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(target.health_timeout_secs);
+    let mut running_since: Option<Instant> = None;
+    loop {
+        let state = docker_output(&[
+            "inspect",
+            "--format",
+            "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}",
+            name,
+        ])?;
+        let (status, health) = state.split_once('|').unwrap_or((state.as_str(), ""));
+
+        if matches!(status, "exited" | "dead" | "restarting") {
+            bail!(
+                "el contenedor no se mantuvo arriba ({status}); últimos logs:\n{}",
+                container_logs(name)
+            );
+        }
+        if status == "running" {
+            if let Some(path) = &target.health_path {
+                if probe(cfg, name, target.port, path) {
+                    println!("  {path} responde");
+                    return Ok(());
+                }
+            } else if health == "healthy" {
+                println!("  HEALTHCHECK de la imagen: healthy");
+                return Ok(());
+            } else if health == "unhealthy" {
+                bail!(
+                    "HEALTHCHECK de la imagen: unhealthy; últimos logs:\n{}",
+                    container_logs(name)
+                );
+            } else if health.is_empty() {
+                let since = *running_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= STABLE_WITHOUT_HEALTHCHECK {
+                    println!(
+                        "  sin health_path ni HEALTHCHECK: solo se verificó que sigue corriendo"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "health check sin éxito tras {}s; últimos logs:\n{}",
+                target.health_timeout_secs,
+                container_logs(name)
+            );
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Prueba la app desde el contenedor de Caddy: misma red y mismo nombre que
+/// usará el tráfico real. `wget` de busybox falla con cualquier status no 2xx/3xx.
+fn probe(cfg: &Config, name: &str, port: u16, path: &str) -> bool {
+    let url = format!("http://{name}:{port}{path}");
+    Command::new("docker")
+        .args([
+            "exec",
+            &cfg.caddy_container,
+            "wget",
+            "-q",
+            "-O",
+            "/dev/null",
+            "-T",
+            "3",
+            &url,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn container_logs(name: &str) -> String {
+    Command::new("docker")
+        .args(["logs", "--tail", "30", name])
+        .output()
+        .map(|o| {
+            let mut text = String::from_utf8_lossy(&o.stdout).into_owned();
+            text.push_str(&String::from_utf8_lossy(&o.stderr));
+            text
+        })
+        .unwrap_or_else(|e| format!("(sin logs: {e})"))
+}
+
+// ---------------------------------------------------------------------------
+// Imágenes y registro
+// ---------------------------------------------------------------------------
+
+fn ensure_image(
+    cfg: &Config,
+    image_ref: &str,
+    image: &str,
+    auth: Option<&RegistryAuth>,
+) -> Result<()> {
+    let present = image_exists(image_ref);
+    // Un digest es inmutable: si ya está, no hace falta el registro.
+    if present && image_ref.contains("@sha256:") {
+        println!("  {image_ref} ya está en el servidor");
+        return Ok(());
+    }
+    match pull(cfg, image_ref, &registry_host(image), auth) {
+        Ok(()) => Ok(()),
+        Err(err) if present => {
+            eprintln!("aviso: pull falló, se usa la copia local de {image_ref}: {err:#}");
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn image_exists(image_ref: &str) -> bool {
+    docker_quiet(&["image", "inspect", image_ref]).is_ok()
+}
+
+fn pull(cfg: &Config, image_ref: &str, host: &str, auth: Option<&RegistryAuth>) -> Result<()> {
+    let Some(auth) = auth else {
+        return docker_quiet(&["pull", "-q", image_ref]).wrap_err("docker pull falló");
+    };
+    // Config de Docker temporal y privada: la credencial solo existe durante este
+    // pull y no pisa la sesión de otros dueños del mismo registro. Se escribe
+    // directo en config.json en vez de usar `docker login`: login la guardaría en
+    // el almacén del sistema (pass, secretservice, Keychain) si hay un helper
+    // instalado, y Docker solo busca ese almacén cuando config.json no trae auths.
+    let dir = TempDir::create(&cfg.data_dir.join("tmp"))?;
+    write_private(&dir.0.join("config.json"), &docker_auth_config(host, auth))?;
+    let config = dir.0.display().to_string();
+    docker_quiet(&["--config", &config, "pull", "-q", image_ref]).wrap_err("docker pull falló")
+}
+
+fn docker_auth_config(host: &str, auth: &RegistryAuth) -> String {
+    // Docker Hub guarda sus credenciales bajo esta clave histórica.
+    let key = if host == "docker.io" {
+        "https://index.docker.io/v1/"
+    } else {
+        host
+    };
+    let encoded = base64(format!("{}:{}", auth.username, auth.token).as_bytes());
+    serde_json::json!({ "auths": { key: { "auth": encoded } } }).to_string()
+}
+
+fn base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if i <= chunk.len() {
+                out.push(TABLE[((n >> shift) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+fn write_private(path: &Path, contents: &str) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(contents.as_bytes())?;
+    Ok(())
+}
+
+/// Host del registro de una imagen, como lo usa la config de Docker.
+fn registry_host(image: &str) -> String {
+    match image.split_once('/') {
+        Some((first, _)) if first.contains('.') || first.contains(':') || first == "localhost" => {
+            first.to_string()
+        }
+        _ => "docker.io".to_string(),
+    }
+}
+
+/// Repositorio sin tag ni digest, p. ej. `ghcr.io/nubitio/vinka`.
+pub fn validate_image_repo(image: &str) -> Result<()> {
+    let (host, path) = match image.split_once('/') {
+        Some((first, rest))
+            if first.contains('.') || first.contains(':') || first == "localhost" =>
+        {
+            (Some(first), rest)
+        }
+        _ => (None, image),
+    };
+    let host_ok = host.is_none_or(|h| {
+        h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    });
+    let path_ok = !path.is_empty()
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && part.chars().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+                })
+        });
+    if !host_ok || !path_ok {
+        bail!("imagen inválida `{image}`; usa el repositorio sin tag, p. ej. ghcr.io/org/app");
+    }
+    Ok(())
+}
+
+/// La referencia debe ser exactamente `<image>:<tag>`, `<image>@sha256:<hex>` o
+/// ambas: una clave de deploy no puede hacer correr otra imagen.
+pub fn validate_image_ref(image: &str, image_ref: &str) -> Result<()> {
+    let invalid = || {
+        eyre!(
+            "referencia `{image_ref}` no válida; debe ser {image}:<tag> o {image}@sha256:<digest>"
+        )
+    };
+    let rest = image_ref.strip_prefix(image).ok_or_else(invalid)?;
+    let (tag, digest) = if let Some(digest) = rest.strip_prefix('@') {
+        (None, Some(digest))
+    } else if let Some(tagged) = rest.strip_prefix(':') {
+        match tagged.split_once('@') {
+            Some((tag, digest)) => (Some(tag), Some(digest)),
+            None => (Some(tagged), None),
+        }
+    } else {
+        return Err(invalid());
+    };
+    let tag_ok = tag.is_none_or(|t| {
+        !t.is_empty()
+            && t.len() <= 128
+            && !t.starts_with(['.', '-'])
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    });
+    let digest_ok = digest.is_none_or(|d| {
+        d.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+        })
+    });
+    if !tag_ok || !digest_ok {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Docker helpers
+// ---------------------------------------------------------------------------
+
+fn docker_quiet(args: &[&str]) -> Result<()> {
+    let output = Command::new("docker").args(args).output()?;
+    if !output.status.success() {
+        bail!(
+            "docker {}: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn docker_output(args: &[&str]) -> Result<String> {
+    let output = Command::new("docker").args(args).output()?;
+    if !output.status.success() {
+        bail!(
+            "docker {}: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn remove_container(name: &str) -> Result<()> {
+    let output = Command::new("docker").args(["rm", "-f", name]).output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() || stderr.contains("No such container") {
+        Ok(())
+    } else {
+        bail!("docker rm {name}: {}", stderr.trim())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lock por app
+// ---------------------------------------------------------------------------
+
+struct DeployLock(PathBuf);
+
+impl DeployLock {
+    fn acquire(dir: &Path, app_id: &str) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join(format!("{app_id}.lock"));
+        for _ in 0..2 {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    writeln!(file, "{}", std::process::id())?;
+                    return Ok(Self(path));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let holder = fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|raw| raw.trim().parse::<u32>().ok());
+                    if let Some(pid) = holder
+                        && process_alive(pid)
+                    {
+                        bail!("ya hay un deploy en curso para esta app (pid {pid})");
+                    }
+                    // Lock de un proceso que ya no existe.
+                    let _ = fs::remove_file(&path);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        bail!("no se pudo tomar el lock {}", path.display())
+    }
+}
+
+impl Drop for DeployLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create(parent: &Path) -> Result<Self> {
+        let path = parent.join(format!("docker-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claves de deploy (authorized_keys con comando forzado)
+// ---------------------------------------------------------------------------
+
+const KEYS_BEGIN: &str = "# BEGIN hostingctl deploy keys (gestionado por hostingctl; no editar)";
+const KEYS_END: &str = "# END hostingctl deploy keys";
+const KEY_TYPES: &[&str] = &[
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
+/// Devuelve `tipo base64` sin el comentario.
+pub fn normalize_public_key(raw: &str) -> Result<String> {
+    let raw = raw.trim();
+    let mut parts = raw.split_whitespace();
+    let (Some(kind), Some(blob)) = (parts.next(), parts.next()) else {
+        bail!("clave pública inválida: se espera `tipo base64 [comentario]`");
+    };
+    let blob_ok = !blob.is_empty()
+        && blob
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='));
+    if raw.contains(['\n', '\r', '"']) || !KEY_TYPES.contains(&kind) || !blob_ok {
+        bail!("clave pública inválida o con opciones; pasa solo la línea `.pub`");
+    }
+    Ok(format!("{kind} {blob}"))
+}
+
+fn render_authorized_keys(existing: &str, keys: &[DeployKey], binary: &str) -> Result<String> {
+    let mut outside = Vec::new();
+    let mut inside = false;
+    for line in existing.lines() {
+        if line == KEYS_BEGIN {
+            inside = true;
+        } else if line == KEYS_END {
+            inside = false;
+        } else if !inside {
+            outside.push(line);
+        }
+    }
+
+    // sshd usa la primera línea que coincide: si la misma clave ya está fuera de
+    // la sección, entraría sin el comando forzado.
+    for key in keys {
+        let blob = key.public_key.split_whitespace().nth(1).unwrap_or_default();
+        if outside
+            .iter()
+            .any(|line| line.split_whitespace().any(|word| word == blob))
+        {
+            bail!(
+                "la clave `{}` ya está en authorized_keys sin restricciones; quítala de ahí primero",
+                key.name
+            );
+        }
+    }
+
+    while outside.last().is_some_and(|l| l.trim().is_empty()) {
+        outside.pop();
+    }
+    let mut out = outside.join("\n");
+    if !keys.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(KEYS_BEGIN);
+        out.push('\n');
+        for key in keys {
+            out.push_str(&format!(
+                "restrict,command=\"{binary} deploy-ssh --key {name}\" {key} hostingctl-deploy-{name}\n",
+                name = key.name,
+                key = key.public_key,
+            ));
+        }
+        out.push_str(KEYS_END);
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+pub fn sync_authorized_keys(cfg: &Config, store: &Store) -> Result<()> {
+    let binary = std::env::current_exe()?.display().to_string();
+    if binary.contains(['"', ' ', '\n']) {
+        bail!("la ruta de hostingctl no puede tener espacios ni comillas: {binary}");
+    }
+    let path = &cfg.deploy_authorized_keys;
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let next = render_authorized_keys(&existing, &store.list_deploy_keys()?, &binary)?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    fs::write(path, next).wrap_err_with(|| format!("escribiendo {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Entrada SSH (`command=` forzado en authorized_keys)
+// ---------------------------------------------------------------------------
+
+/// Lo único que una clave de deploy puede pedir por SSH.
+#[derive(Parser, Debug)]
+#[command(
+    name = "deploy-ssh",
+    no_binary_name = true,
+    disable_help_subcommand = true
+)]
+struct RemoteCli {
+    #[command(subcommand)]
+    command: RemoteCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum RemoteCommand {
+    /// Desplegar una imagen: `deploy <cliente> <app> <imagen>`
+    Deploy {
+        client: String,
+        app: String,
+        image: String,
+        #[command(flatten)]
+        registry: RemoteRegistry,
+    },
+    /// Volver a la imagen exitosa anterior
+    Rollback {
+        client: String,
+        app: String,
+        #[command(flatten)]
+        registry: RemoteRegistry,
+    },
+    /// Últimos deploys de la app
+    History {
+        client: String,
+        app: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+struct RemoteRegistry {
+    /// Usuario del registro; el token llega por stdin con --token-stdin
+    #[arg(long)]
+    registry_user: Option<String>,
+    #[arg(long)]
+    token_stdin: bool,
+}
+
+pub fn serve_ssh(cfg: &Config, store: &Store, key_name: &str) -> Result<()> {
+    let raw = std::env::var("SSH_ORIGINAL_COMMAND").map_err(|_| {
+        eyre!("uso: ssh <servidor> \"deploy <cliente> <app> <imagen> [--registry-user U --token-stdin]\"")
+    })?;
+    let cli = RemoteCli::try_parse_from(raw.split_whitespace()).map_err(|e| eyre!("{e}"))?;
+
+    let (client, app, action) = match &cli.command {
+        RemoteCommand::Deploy { client, app, .. } => (client, app, "deploy"),
+        RemoteCommand::Rollback { client, app, .. } => (client, app, "rollback"),
+        RemoteCommand::History { client, app, .. } => (client, app, "history"),
+    };
+    let app_id = store
+        .app_id(client, app)
+        .map_err(|_| eyre!("app no encontrada: {client}/{app}"))?;
+    if !store.deploy_key_allows(key_name, &app_id)? {
+        bail!("la clave `{key_name}` no tiene permiso para {action} en {client}/{app}");
+    }
+    let actor = format!("ssh:{key_name}");
+
+    match cli.command {
+        RemoteCommand::Deploy {
+            image, registry, ..
+        } => {
+            let opts = remote_options(actor, registry)?;
+            run(cfg, store, &app_id, &image, &opts)
+        }
+        RemoteCommand::Rollback { registry, .. } => {
+            let opts = remote_options(actor, registry)?;
+            rollback(cfg, store, &app_id, &opts)
+        }
+        RemoteCommand::History { limit, .. } => print_history(store, &app_id, limit),
+    }
+}
+
+fn remote_options(actor: String, registry: RemoteRegistry) -> Result<Options> {
+    Ok(Options {
+        actor,
+        registry: read_registry_auth(registry.registry_user, registry.token_stdin)?,
+    })
+}
+
+/// Lee el token del registro desde stdin, nunca de los argumentos (quedarían en
+/// logs y en `ps`).
+pub fn read_registry_auth(user: Option<String>, token_stdin: bool) -> Result<Option<RegistryAuth>> {
+    if !token_stdin {
+        if user.is_some() {
+            bail!("--registry-user requiere --token-stdin");
+        }
+        return Ok(None);
+    }
+    let mut token = String::new();
+    std::io::stdin().read_to_string(&mut token)?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        bail!("--token-stdin no recibió ningún token");
+    }
+    Ok(Some(RegistryAuth {
+        username: user.unwrap_or_else(|| "token".to_string()),
+        token,
+    }))
+}
+
+pub fn print_history(store: &Store, app_id: &str, limit: usize) -> Result<()> {
+    for d in store.list_deploys(app_id, limit)? {
+        println!(
+            "{}\t{}\t{}\t{}\t{}{}",
+            d.started_at.format("%Y-%m-%d %H:%M:%S"),
+            d.status,
+            d.container,
+            d.image_ref,
+            d.actor,
+            d.message
+                .map(|m| format!("\t{}", m.lines().next().unwrap_or_default()))
+                .unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn app(upstream: &str) -> App {
+        App {
+            id: "app-1".into(),
+            client_slug: "nubit".into(),
+            slug: "web".into(),
+            domain: "web.example.com".into(),
+            upstream: upstream.into(),
+            notes: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn image_ref_must_belong_to_the_configured_image() {
+        let image = "ghcr.io/nubitio/web";
+        assert!(validate_image_ref(image, "ghcr.io/nubitio/web:3f2a1c").is_ok());
+        assert!(validate_image_ref(image, &format!("ghcr.io/nubitio/web@{DIGEST}")).is_ok());
+        assert!(validate_image_ref(image, &format!("ghcr.io/nubitio/web:v1.2@{DIGEST}")).is_ok());
+
+        for bad in [
+            "ghcr.io/nubitio/other:1",
+            "ghcr.io/nubitio/web-evil:1",
+            "ghcr.io/nubitio/web/evil:1",
+            "ghcr.io/nubitio/web",
+            "ghcr.io/nubitio/web:",
+            "ghcr.io/nubitio/web:-x",
+            "ghcr.io/nubitio/web:a b",
+            "ghcr.io/nubitio/web@sha256:abc",
+            "ghcr.io/nubitio/web:1 --privileged",
+        ] {
+            assert!(validate_image_ref(image, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn image_repo_rejects_tags_and_uppercase() {
+        assert!(validate_image_repo("ghcr.io/nubitio/web").is_ok());
+        assert!(validate_image_repo("localhost:5000/web").is_ok());
+        assert!(validate_image_repo("nginx").is_ok());
+        assert!(validate_image_repo("ghcr.io/nubitio/web:latest").is_err());
+        assert!(validate_image_repo("ghcr.io/Nubitio/web").is_err());
+        assert!(validate_image_repo("ghcr.io//web").is_err());
+    }
+
+    #[test]
+    fn registry_auth_is_written_for_the_right_host() {
+        let auth = RegistryAuth {
+            username: "bot".into(),
+            token: "s3cret".into(),
+        };
+        let ghcr: serde_json::Value =
+            serde_json::from_str(&docker_auth_config("ghcr.io", &auth)).unwrap();
+        assert_eq!(ghcr["auths"]["ghcr.io"]["auth"], "Ym90OnMzY3JldA==");
+        let hub: serde_json::Value =
+            serde_json::from_str(&docker_auth_config("docker.io", &auth)).unwrap();
+        assert!(hub["auths"]["https://index.docker.io/v1/"]["auth"].is_string());
+    }
+
+    #[test]
+    fn base64_matches_the_standard_alphabet_and_padding() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"\xff\xfe\xfd"), "//79");
+    }
+
+    #[test]
+    fn registry_host_follows_docker_rules() {
+        assert_eq!(registry_host("ghcr.io/nubitio/web"), "ghcr.io");
+        assert_eq!(registry_host("localhost:5000/web"), "localhost:5000");
+        assert_eq!(registry_host("library/nginx"), "docker.io");
+        assert_eq!(registry_host("nginx"), "docker.io");
+    }
+
+    #[test]
+    fn plan_alternates_colors_and_leaves_foreign_containers_alone() {
+        let plan = plan_containers(&app("nubit_web_blue:8080"));
+        assert_eq!(plan.next, "nubit_web_green");
+        assert_eq!(plan.current, Current::Ours("nubit_web_blue".into()));
+
+        let plan = plan_containers(&app("nubit_web_green:8080"));
+        assert_eq!(plan.next, "nubit_web_blue");
+
+        let plan = plan_containers(&app("tomcat_nubit:8080"));
+        assert_eq!(plan.next, "nubit_web_blue");
+        assert_eq!(plan.current, Current::Foreign("tomcat_nubit".into()));
+
+        let plan = plan_containers(&app("https://api.example.com"));
+        assert_eq!(plan.current, Current::None);
+    }
+
+    #[test]
+    fn rollback_goes_to_the_previous_different_successful_image() {
+        let deploy = |image: &str, status: &str| crate::store::Deploy {
+            id: image.into(),
+            app_id: "app-1".into(),
+            image_ref: image.into(),
+            container: "c".into(),
+            status: status.into(),
+            actor: "me".into(),
+            message: None,
+            started_at: Utc::now(),
+            finished_at: None,
+        };
+        let history = vec![
+            deploy("ghcr.io/o/web:4", "failed"),
+            deploy("ghcr.io/o/web:3", "succeeded"),
+            deploy("ghcr.io/o/web:3", "succeeded"),
+            deploy("ghcr.io/o/web:2", "succeeded"),
+            deploy("docker.io/old/web:1", "succeeded"),
+        ];
+        assert_eq!(
+            rollback_candidate(&history, "ghcr.io/o/web").as_deref(),
+            Some("ghcr.io/o/web:2")
+        );
+        assert_eq!(rollback_candidate(&history[..2], "ghcr.io/o/web"), None);
+        // Con el repositorio cambiado no se vuelve a imágenes del anterior.
+        assert_eq!(rollback_candidate(&history, "ghcr.io/o/new"), None);
+    }
+
+    #[test]
+    fn lock_rejects_a_second_deploy_and_recovers_stale_locks() {
+        let dir = std::env::temp_dir().join(format!("hostingctl-lock-{}", uuid::Uuid::new_v4()));
+        let first = DeployLock::acquire(&dir, "app").unwrap();
+        assert!(DeployLock::acquire(&dir, "app").is_err());
+        drop(first);
+        assert!(DeployLock::acquire(&dir, "app").is_ok());
+
+        // Un pid que no existe deja un lock huérfano que se recupera.
+        fs::write(dir.join("app.lock"), "999999999\n").unwrap();
+        assert!(DeployLock::acquire(&dir, "app").is_ok());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn key(name: &str, public_key: &str) -> DeployKey {
+        DeployKey {
+            id: name.into(),
+            name: name.into(),
+            public_key: public_key.into(),
+            apps: vec![],
+            created_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn authorized_keys_keeps_other_lines_and_replaces_the_managed_section() {
+        let existing = format!(
+            "ssh-ed25519 AAAAadmin admin@laptop\n\n{KEYS_BEGIN}\nrestrict,command=\"old\" ssh-ed25519 AAAAold\n{KEYS_END}\n"
+        );
+        let out = render_authorized_keys(
+            &existing,
+            &[key("gha-web", "ssh-ed25519 AAAAweb")],
+            "/usr/local/bin/hostingctl",
+        )
+        .unwrap();
+        assert!(out.starts_with("ssh-ed25519 AAAAadmin admin@laptop\n\n"));
+        assert!(out.contains(
+            "restrict,command=\"/usr/local/bin/hostingctl deploy-ssh --key gha-web\" ssh-ed25519 AAAAweb hostingctl-deploy-gha-web\n"
+        ));
+        assert!(!out.contains("AAAAold"));
+        assert_eq!(out.matches(KEYS_BEGIN).count(), 1);
+
+        let cleared = render_authorized_keys(&out, &[], "/x").unwrap();
+        assert_eq!(cleared, "ssh-ed25519 AAAAadmin admin@laptop\n");
+    }
+
+    #[test]
+    fn authorized_keys_refuses_a_key_that_is_already_unrestricted() {
+        let err = render_authorized_keys(
+            "ssh-ed25519 AAAAweb someone\n",
+            &[key("gha-web", "ssh-ed25519 AAAAweb")],
+            "/x",
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn public_keys_are_normalized_and_options_rejected() {
+        assert_eq!(
+            normalize_public_key("ssh-ed25519 AAAAC3Nz+/= gha@ci\n").unwrap(),
+            "ssh-ed25519 AAAAC3Nz+/="
+        );
+        assert!(normalize_public_key("command=\"sh\" ssh-ed25519 AAAA").is_err());
+        assert!(normalize_public_key("ssh-dss AAAA").is_err());
+        assert!(normalize_public_key("ssh-ed25519").is_err());
+    }
+
+    #[test]
+    fn remote_cli_accepts_only_known_commands() {
+        let cli = RemoteCli::try_parse_from(
+            "deploy nubit web ghcr.io/nubitio/web:1 --registry-user bot --token-stdin"
+                .split_whitespace(),
+        )
+        .unwrap();
+        assert!(matches!(cli.command, RemoteCommand::Deploy { .. }));
+        assert!(RemoteCli::try_parse_from("rm -rf /".split_whitespace()).is_err());
+        assert!(RemoteCli::try_parse_from("deploy nubit web".split_whitespace()).is_err());
+    }
+}

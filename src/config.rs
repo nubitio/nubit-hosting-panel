@@ -24,6 +24,19 @@ pub struct Config {
     pub wp_cli_image: String,
     #[serde(default)]
     pub db_servers: HashMap<String, DbServerSecret>,
+    /// Contenedor de Caddy; los health checks de deploy corren desde él, así se
+    /// prueba la misma ruta de red que usará el tráfico real.
+    #[serde(default = "default_caddy_container")]
+    pub caddy_container: String,
+    /// Red Docker compartida con Caddy donde corren las apps desplegadas.
+    #[serde(default = "default_wp_network")]
+    pub deploy_network: String,
+    /// Carpeta con los `.env` de cada app: `<dir>/<cliente>/<app>.env`.
+    #[serde(default = "default_deploy_env_dir")]
+    pub deploy_env_dir: PathBuf,
+    /// authorized_keys donde hostingctl gestiona las claves de deploy.
+    #[serde(default = "default_deploy_authorized_keys")]
+    pub deploy_authorized_keys: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +90,10 @@ impl Config {
             wp_image: default_wp_image(),
             wp_cli_image: default_wp_cli_image(),
             db_servers: HashMap::new(),
+            caddy_container: default_caddy_container(),
+            deploy_network: default_wp_network(),
+            deploy_env_dir: default_deploy_env_dir(),
+            deploy_authorized_keys: default_deploy_authorized_keys(),
         })
     }
 
@@ -123,6 +140,18 @@ fn default_wp_image() -> String {
 
 fn default_wp_cli_image() -> String {
     "wordpress:cli-php8.5".to_string()
+}
+
+fn default_caddy_container() -> String {
+    "caddy".to_string()
+}
+
+fn default_deploy_env_dir() -> PathBuf {
+    PathBuf::from("/opt/hosting/env")
+}
+
+fn default_deploy_authorized_keys() -> PathBuf {
+    PathBuf::from("/root/.ssh/authorized_keys")
 }
 
 fn env_key(value: &str) -> String {
