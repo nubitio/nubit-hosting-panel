@@ -496,8 +496,27 @@ fn write_env_file(
 fn write_compose_file(path: &Path, opts: &ProvisionOptions, container: &str) -> Result<()> {
     let compose = render_compose(&opts.image, container, &opts.network);
     fs::write(path, compose).wrap_err_with(|| format!("escribiendo {}", path.display()))?;
+    let mpm = path.with_file_name("apache-mpm.conf");
+    fs::write(&mpm, APACHE_MPM_PREFORK_CONF)
+        .wrap_err_with(|| format!("escribiendo {}", mpm.display()))?;
     Ok(())
 }
+
+/// Tope de memoria del contenedor de WordPress: un pico de bots queda dentro del
+/// sitio en vez de dejar al servidor sin memoria.
+pub const WORDPRESS_MEM_LIMIT: &str = "768m";
+
+/// Apache prefork con pocos procesos: por defecto admite 150 (de 20 a 60 MB cada
+/// uno) y un escáner de vulnerabilidades basta para agotar la RAM del servidor.
+pub const APACHE_MPM_PREFORK_CONF: &str = "# hostingctl: limite de procesos de Apache (ver README, WordPress)\n\
+<IfModule mpm_prefork_module>\n\
+\tStartServers 2\n\
+\tMinSpareServers 2\n\
+\tMaxSpareServers 5\n\
+\tServerLimit 20\n\
+\tMaxRequestWorkers 20\n\
+\tMaxConnectionsPerChild 500\n\
+</IfModule>\n";
 
 pub fn render_compose(image: &str, container: &str, network: &str) -> String {
     format!(
@@ -506,10 +525,12 @@ pub fn render_compose(image: &str, container: &str, network: &str) -> String {
     image: {image}
     container_name: {container}
     restart: unless-stopped
+    mem_limit: {WORDPRESS_MEM_LIMIT}
     env_file:
       - .env
     volumes:
       - ./html:/var/www/html
+      - ./apache-mpm.conf:/etc/apache2/mods-available/mpm_prefork.conf:ro
     networks:
       - {network}
 
@@ -1412,6 +1433,12 @@ mod tests {
         assert!(compose.contains("container_name: cliente_web_wordpress"));
         assert!(compose.contains("hosting:"));
         assert!(compose.contains("external: true"));
+        assert!(compose.contains("mem_limit: 768m"));
+        assert!(
+            compose.contains("./apache-mpm.conf:/etc/apache2/mods-available/mpm_prefork.conf:ro")
+        );
+        assert!(APACHE_MPM_PREFORK_CONF.contains("MaxRequestWorkers 20"));
+        assert!(APACHE_MPM_PREFORK_CONF.contains("ServerLimit 20"));
     }
 
     #[test]
