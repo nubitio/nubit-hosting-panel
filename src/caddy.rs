@@ -173,7 +173,7 @@ fn render_wordpress_hardening(upstream: &str) -> String {
         return String::new();
     }
 
-    "  header {\n    X-Content-Type-Options nosniff\n    X-Frame-Options SAMEORIGIN\n    Referrer-Policy strict-origin-when-cross-origin\n  }\n  @wp_sensitive_path {\n    path /.env /.git* /wp-config.php /readme.html /license.txt /xmlrpc.php\n  }\n  respond @wp_sensitive_path 403\n  @wp_sensitive_ext {\n    path_regexp (?i).*[.](sql|sql[.]gz|tar|tar[.]gz|tgz|zip|bak)$\n  }\n  respond @wp_sensitive_ext 403\n  @wp_uploads_php {\n    path /wp-content/uploads/*.php /wp-content/uploads/*/*.php /wp-content/uploads/*/*/*.php /wp-content/uploads/*/*/*/*.php\n  }\n  respond @wp_uploads_php 403\n"
+    "  header {\n    X-Content-Type-Options nosniff\n    X-Frame-Options SAMEORIGIN\n    Referrer-Policy strict-origin-when-cross-origin\n  }\n  @wp_sensitive_path {\n    path /.env* /env.* /.git* /wp-config* /readme.html /license.txt /xmlrpc.php\n  }\n  respond @wp_sensitive_path 403\n  @wp_sensitive_ext {\n    path_regexp (?i).*([.](sql|sql[.]gz|tar|tar[.]gz|tgz|zip|bak|bkp|backup|old|orig|save|sav|swp)|~)$\n  }\n  respond @wp_sensitive_ext 403\n  @wp_uploads_php {\n    path /wp-content/uploads/*.php /wp-content/uploads/*/*.php /wp-content/uploads/*/*/*.php /wp-content/uploads/*/*/*/*.php\n  }\n  respond @wp_uploads_php 403\n"
         .to_string()
 }
 
@@ -197,12 +197,14 @@ pub fn bootstrap(cfg: &Config) -> Result<bool> {
         backup(path)?;
     }
 
-    let mut next = existing.trim_end().to_string();
-    if !next.is_empty() {
-        next.push_str("\n\n");
+    // Al inicio: un sitio escrito a mano solo puede importar un snippet de
+    // hostingctl (`hostingctl_upstream_*`) si ya está definido arriba.
+    let mut next = format!("{import_line}\n");
+    if !existing.trim().is_empty() {
+        next.push('\n');
+        next.push_str(existing.trim_end());
+        next.push('\n');
     }
-    next.push_str(&import_line);
-    next.push('\n');
     fs::write(path, next).wrap_err_with(|| format!("escribiendo {}", path.display()))?;
     Ok(true)
 }
@@ -502,6 +504,31 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_puts_the_import_before_every_site_once() {
+        let dir = std::env::temp_dir().join(format!("hostingctl-boot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let caddyfile = dir.join("Caddyfile");
+        std::fs::write(
+            &caddyfile,
+            "billing.example {\n  import hostingctl_upstream_x\n}\n",
+        )
+        .unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            "data_dir = \"{d}\"\ncaddyfile_path = \"{d}/Caddyfile\"\ncaddy_managed_path = \"{d}/hostingctl.caddy\"\n",
+            d = dir.display()
+        ))
+        .unwrap();
+        assert!(bootstrap(&cfg).unwrap());
+        let text = std::fs::read_to_string(&caddyfile).unwrap();
+        assert!(
+            text.starts_with("import hostingctl.caddy\n\nbilling.example {"),
+            "{text}"
+        );
+        assert!(!bootstrap(&cfg).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn render_block_adds_wordpress_security_rules() {
         let rendered = render_block(
             &[App {
@@ -517,11 +544,13 @@ mod tests {
         );
 
         assert!(rendered.contains("X-Content-Type-Options nosniff"));
-        assert!(
-            rendered
-                .contains("path /.env /.git* /wp-config.php /readme.html /license.txt /xmlrpc.php")
-        );
-        assert!(rendered.contains("path_regexp (?i).*[.](sql|sql[.]gz|tar|tar[.]gz|tgz|zip|bak)$"));
+        // Escáneres buscan variantes (wp-config.php.bkp, wp-config~, /env.backup): Caddy las corta antes de PHP.
+        assert!(rendered.contains(
+            "path /.env* /env.* /.git* /wp-config* /readme.html /license.txt /xmlrpc.php"
+        ));
+        assert!(rendered.contains(
+            "path_regexp (?i).*([.](sql|sql[.]gz|tar|tar[.]gz|tgz|zip|bak|bkp|backup|old|orig|save|sav|swp)|~)$"
+        ));
         assert!(rendered.contains("/wp-content/uploads/*.php"));
     }
 }

@@ -12,13 +12,14 @@
 - Registro/listado de sitios/apps/dominios por cliente.
 - Export/import JSON de metadata del panel sin secretos.
 - Caddy en archivo gestionado separado: `hostingctl.caddy`.
-- `caddy bootstrap` para agregar `import hostingctl.caddy` al Caddyfile principal.
+- `caddy bootstrap` para agregar `import hostingctl.caddy` al inicio del Caddyfile principal (los snippets deben definirse antes del sitio que los importa).
 - `caddy apply` con backup y validación antes de reload.
 - Cada sitio reintenta el upstream hasta 15 s (reinicios cortos no dan 502) y, si sigue caído, muestra una página "Estamos actualizando el sitio" (JSON si el cliente pide `application/json`), manteniendo el status 502/503/504.
 - Cada sitio deja log de acceso en JSON en `/data/logs/access.log` (volumen de datos de Caddy), rotado a 100 MiB (comprimido al rotar) y guardado 90 días. Un sitio sin interés para investigar incidentes, como la telemetría de `ingest.nubit.io`, puede quedar fuera no importándolo. Caddy solo registra los sitios con `log`, así que los sitios escritos a mano en el Caddyfile deben llevar `import hostingctl_access_log`; un sitio sin él no deja rastro.
 - DB servers sin secretos en SQLite.
 - Credenciales DB por env var o `config.toml`; env var tiene prioridad.
 - MariaDB/MySQL: crear databases, crear usuarios, grants, provision, reset password, backup y restore local.
+- WordPress (`wp provision`) con límites: el contenedor tiene `mem_limit: 768m` y Apache prefork como máximo 20 procesos (`apache-mpm.conf` en la carpeta del sitio). Sin ellos, un escáner de vulnerabilidades levanta 150 procesos por sitio y deja al servidor sin memoria. Caddy corta antes de PHP las rutas que buscan esos escáneres (`/.env*`, `/env.*`, `/wp-config*`, respaldos `.bak`, `.bkp`, `.old`, `.orig`, `.swp`, `~`, dumps y comprimidos).
 - `status` y `doctor` para diagnóstico del VPS.
 - Deploys blue/green sin downtime desde CI (`deploy`), con historial, rollback y claves SSH limitadas por app.
 - Auto-update con timer de systemd (`auto-update enable`), que no interrumpe deploys y vuelve a la versión anterior si la nueva no arranca.
@@ -62,7 +63,7 @@ Una sola vez:
 hostingctl caddy bootstrap
 ```
 
-Esto agrega al Caddyfile principal:
+Esto agrega al inicio del Caddyfile principal:
 
 ```txt
 import hostingctl.caddy
