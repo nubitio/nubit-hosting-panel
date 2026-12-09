@@ -80,6 +80,8 @@ pub struct DeployRole {
     pub replaces: Option<String>,
     /// Tiempo máximo de una tarea, o de apagado ordenado de un worker.
     pub timeout_secs: u64,
+    /// Recibir también las variables de `<app>.env`; si no, solo las del rol.
+    pub app_env: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -314,6 +316,7 @@ const MIGRATIONS: &[&str] = &[
         health_cmd TEXT,
         replaces TEXT,
         timeout_secs INTEGER NOT NULL DEFAULT 600,
+        app_env INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL,
         PRIMARY KEY (app_id, name)
     );
@@ -947,11 +950,11 @@ impl Store {
             bail!("el rol necesita un comando");
         }
         self.conn.execute(
-            "INSERT INTO deploy_roles (app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO deploy_roles (app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at, app_env)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(app_id, name) DO UPDATE SET kind = excluded.kind, command = excluded.command,
                 volumes = excluded.volumes, memory = excluded.memory, health_cmd = excluded.health_cmd,
-                replaces = excluded.replaces, timeout_secs = excluded.timeout_secs",
+                replaces = excluded.replaces, timeout_secs = excluded.timeout_secs, app_env = excluded.app_env",
             params![
                 role.app_id,
                 role.name,
@@ -963,6 +966,7 @@ impl Store {
                 role.replaces,
                 role.timeout_secs as i64,
                 role.created_at.to_rfc3339(),
+                role.app_env,
             ],
         )?;
         Ok(())
@@ -982,7 +986,7 @@ impl Store {
     /// Roles de la app en orden de nombre: las tareas corren en ese orden.
     pub fn list_deploy_roles(&self, app_id: &str) -> Result<Vec<DeployRole>> {
         let mut stmt = self.conn.prepare(
-            "SELECT app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at
+            "SELECT app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at, app_env
              FROM deploy_roles WHERE app_id = ?1 ORDER BY name",
         )?;
         let rows = stmt.query_map([app_id], |row| {
@@ -1006,6 +1010,7 @@ impl Store {
                 replaces: row.get(7)?,
                 timeout_secs: row.get::<_, i64>(8)?.max(1) as u64,
                 created_at: parse_dt(row.get::<_, String>(9)?)?,
+                app_env: row.get(10)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -1365,6 +1370,7 @@ mod tests {
             health_cmd: None,
             replaces: Some("web-worker-1".into()),
             timeout_secs: 30,
+            app_env: name != "migrate",
             created_at: Utc::now(),
         };
         store
@@ -1385,6 +1391,8 @@ mod tests {
         assert_eq!(roles.len(), 2);
         assert_eq!(roles[0].name, "migrate");
         assert_eq!(roles[0].kind, RoleKind::Task);
+        assert!(!roles[0].app_env);
+        assert!(roles[1].app_env);
         assert_eq!(roles[1].command[2], "messenger:consume");
         assert_eq!(roles[1].replaces.as_deref(), Some("web-worker-1"));
         store.delete_deploy_role(&app.id, "migrate").unwrap();

@@ -465,6 +465,15 @@ pub fn role_env_file(cfg: &Config, app: &App, role: &str) -> PathBuf {
         .join(format!("{}.{role}.env", app.slug))
 }
 
+fn role_env_files(cfg: &Config, app: &App, role: &DeployRole) -> Vec<PathBuf> {
+    let own = role_env_file(cfg, app, &role.name);
+    if role.app_env {
+        vec![env_file(cfg, app), own]
+    } else {
+        vec![own]
+    }
+}
+
 /// Argumentos comunes de `docker run`: nombre, labels, logs, memoria, env y volúmenes.
 fn base_args(
     app: &App,
@@ -548,7 +557,7 @@ fn role_args(
         &role.name,
         name,
         role.memory.as_deref(),
-        &[env_file(cfg, app), role_env_file(cfg, app, &role.name)],
+        &role_env_files(cfg, app, role),
         &role.volumes,
     ));
     // Los roles no reciben tráfico: no entran a la red de Caddy salvo que la app
@@ -1355,6 +1364,7 @@ mod tests {
             health_cmd: None,
             replaces: None,
             timeout_secs: 30,
+            app_env: true,
             created_at: Utc::now(),
         }
     }
@@ -1426,6 +1436,21 @@ mod tests {
         assert_eq!(flag_values(&args, "--entrypoint"), vec!["php"]);
         let image = args.iter().position(|a| a == "img:1").unwrap();
         assert_eq!(&args[image + 1..], ["bin/setup"]);
+
+        // Sin las variables de la app: solo las del rol.
+        task.app_env = false;
+        let args = role_args(
+            &cfg,
+            &app("x:80"),
+            &target(&["web_default"]),
+            &task,
+            "nubit_web_migrate",
+            "img:1",
+        );
+        assert_eq!(
+            flag_values(&args, "--env-file"),
+            vec![dir.join("nubit/web.migrate.env").display().to_string()]
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

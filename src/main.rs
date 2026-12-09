@@ -154,7 +154,7 @@ enum DeploySubcommand {
     },
     /// Agregar o reemplazar un rol: tarea antes del deploy o worker después (misma imagen)
     #[command(
-        after_help = "Ejemplos:\n  hostingctl deploy role-set nubit vinka migrate --kind task -- php bin/setup\n  hostingctl deploy role-set nubit vinka worker --kind worker --memory 256m --replaces vinka-worker-1 -- php bin/console messenger:consume async\n\nVariables: las de la app más <env-dir>/<cliente>/<app>.<rol>.env (solo para ese rol)."
+        after_help = "Ejemplos:\n  hostingctl deploy role-set nubit vinka migrate --kind task -- php bin/setup\n  hostingctl deploy role-set nubit vinka worker --kind worker --memory 256m --replaces vinka-worker-1 -- php bin/console messenger:consume async\n\nVariables: las de la app más <env-dir>/<cliente>/<app>.<rol>.env (solo para ese rol); con --no-app-env, solo las del rol."
     )]
     RoleSet {
         client: String,
@@ -178,6 +178,9 @@ enum DeploySubcommand {
         /// Segundos máximos de una tarea, o de apagado ordenado de un worker
         #[arg(long)]
         timeout: Option<u64>,
+        /// Usar solo <app>.<rol>.env, sin las variables de <app>.env
+        #[arg(long)]
+        no_app_env: bool,
         /// Comando completo tras `--`; el primer elemento reemplaza el entrypoint
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -1387,6 +1390,7 @@ fn main() -> Result<()> {
                 health_cmd,
                 replaces,
                 timeout,
+                no_app_env,
                 command,
             } => {
                 let app = find_app(&store, &client, &slug)?;
@@ -1423,6 +1427,7 @@ fn main() -> Result<()> {
                     health_cmd,
                     replaces,
                     timeout_secs: timeout.unwrap_or(default_timeout),
+                    app_env: !no_app_env,
                     created_at: chrono::Utc::now(),
                 })?;
                 println!(

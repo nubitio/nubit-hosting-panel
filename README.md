@@ -211,7 +211,7 @@ hostingctl deploy role-set nubit vinka backup --kind worker --volume vinka_backu
 
 - Orden de un deploy: tareas (por nombre) → web nueva y health check → Caddy → web anterior detenida → workers.
 - El primer elemento del comando reemplaza el entrypoint de la imagen. Los contenedores se llaman `<cliente>_<app>_<rol>`.
-- Variables: las de `<app>.env` más `<app>.<rol>.env` solo para ese rol. Lo que la web no debe ver (p. ej. la contraseña del dueño de la base) va solo en el archivo del rol.
+- Variables: las de `<app>.env` más `<app>.<rol>.env` solo para ese rol. Lo que la web no debe ver (p. ej. la contraseña del dueño de la base) va solo en el archivo del rol. Con `--no-app-env` el rol recibe solo su archivo: útil para que una tarea o un respaldo no vean los secretos de la web.
 - Cada worker se detiene antes de arrancar el nuevo, así un scheduler nunca corre dos veces. `--replaces` detiene, sin borrarlo, el contenedor ajeno que hacía ese trabajo (p. ej. el de Portainer) en el primer deploy.
 - `--timeout`: tiempo máximo de una tarea (600 s por defecto) o de apagado ordenado de un worker (30 s).
 - Si un worker no arranca, la web nueva ya sirve: el deploy queda `failed` con ese detalle y el worker queda detenido para revisar sus logs.
