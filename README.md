@@ -198,7 +198,7 @@ hostingctl deploy setup vinka web \
 
 ### Apps de varios contenedores
 
-La base de datos, Redis o Mercure no los toca el deploy: siguen en su stack (compose) y los contenedores de la app se unen a su red con `--network` en `deploy setup` (repetible). La web entra además a la red de Caddy; los roles, solo a las redes de la app. Si el resto del stack llama a la web por su nombre de servicio (p. ej. `http://php/.well-known/mercure`), agrega `--network-alias php`: la web lo tiene en las redes del stack, no en la de Caddy.
+La base de datos, Redis o Mercure no los toca el deploy: siguen en su stack (compose) y los contenedores de la app se unen a su red con `--network` en `deploy setup` (repetible). La web entra además a la red de Caddy; los roles, solo a las redes de la app. Si los roles necesitan algo que vive en la red de Caddy (una base o un Mercure compartidos), pon esa red también en `--network`; la web no se une dos veces. Si el resto del stack llama a la web por su nombre de servicio (p. ej. `http://php/.well-known/mercure`), agrega `--network-alias php`: la web lo tiene en las redes del stack, no en la de Caddy.
 
 Lo que usa la misma imagen que la web se declara como roles:
 
