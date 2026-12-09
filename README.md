@@ -193,6 +193,31 @@ hostingctl deploy setup vinka web \
 - La app corre en la red `deploy_network` (por defecto `hosting`), la misma que Caddy.
 - Si la app hoy la sirve otro contenedor (p. ej. un stack de Portainer), el primer deploy toma el tráfico y deja el anterior corriendo: detenlo tú cuando confirmes.
 
+### Apps de varios contenedores
+
+La base de datos, Redis o Mercure no los toca el deploy: siguen en su stack (compose) y los contenedores de la app se unen a su red con `--network` en `deploy setup` (repetible). La web entra además a la red de Caddy; los roles, solo a las redes de la app.
+
+Lo que usa la misma imagen que la web se declara como roles:
+
+```sh
+# Corre una vez con la imagen nueva antes de arrancar la web; si falla, no se despliega nada.
+hostingctl deploy role-set nubit vinka migrate --kind task -- php bin/setup
+# Proceso permanente: tras el cambio de tráfico se detiene el anterior y arranca el nuevo.
+hostingctl deploy role-set nubit vinka worker --kind worker --memory 256m \
+  --replaces vinka-worker-1 -- php bin/console messenger:consume async --time-limit=3600
+hostingctl deploy role-set nubit vinka backup --kind worker --volume vinka_backups:/backups \
+  --health-cmd 'test -f /backups/.last-success' -- vinka-backup-loop
+```
+
+- Orden de un deploy: tareas (por nombre) → web nueva y health check → Caddy → web anterior detenida → workers.
+- El primer elemento del comando reemplaza el entrypoint de la imagen. Los contenedores se llaman `<cliente>_<app>_<rol>`.
+- Variables: las de `<app>.env` más `<app>.<rol>.env` solo para ese rol. Lo que la web no debe ver (p. ej. la contraseña del dueño de la base) va solo en el archivo del rol. Con `--no-app-env` el rol recibe solo su archivo: útil para que una tarea o un respaldo no vean los secretos de la web.
+- Cada worker se detiene antes de arrancar el nuevo, así un scheduler nunca corre dos veces. `--replaces` detiene, sin borrarlo, el contenedor ajeno que hacía ese trabajo (p. ej. el de Portainer) en el primer deploy.
+- `--timeout`: tiempo máximo de una tarea (600 s por defecto) o de apagado ordenado de un worker (30 s).
+- Si un worker no arranca, la web nueva ya sirve: el deploy queda `failed` con ese detalle y el worker queda detenido para revisar sus logs.
+- Un rollback corre las tareas con la imagen anterior: las migraciones deben tolerarlo (solo agregar columnas y tablas, no borrarlas en el mismo release).
+- `hostingctl deploy role-delete <cliente> <app> <rol> --yes` quita el rol y su contenedor. `deploy history` muestra redes y roles.
+
 ### Apps en una ruta de otro sitio
 
 Si la app vive en una ruta de un sitio que se mantiene a mano en el Caddyfile (p. ej. `nubit.io/vinka`), regístrala con esa ruta como dominio:

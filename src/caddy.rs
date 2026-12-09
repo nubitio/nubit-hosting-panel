@@ -61,7 +61,13 @@ pub fn render_block(apps: &[App], aliases: &[DomainAlias]) -> String {
 /// Apps con una ruta en `domain` (p. ej. `nubit.io/vinka`) no tienen bloque de sitio
 /// propio: comparten el de su dominio, que se mantiene a mano en el Caddyfile.
 pub fn upstream_snippet_name(app: &App) -> Option<String> {
-    app.domain
+    // `http://host` es una dirección de sitio de Caddy, no una ruta.
+    let address = app
+        .domain
+        .strip_prefix("http://")
+        .or_else(|| app.domain.strip_prefix("https://"))
+        .unwrap_or(&app.domain);
+    address
         .contains('/')
         .then(|| format!("hostingctl_upstream_{}_{}", app.client_slug, app.slug))
 }
@@ -419,6 +425,20 @@ mod tests {
         // Ni bloque de sitio ni redirecciones para la ruta.
         assert!(!rendered.contains("nubit.io/vinka {"));
         assert!(!rendered.contains("www.nubit.io/vinka {"));
+
+        // Una dirección con esquema es un sitio, no una ruta.
+        for domain in ["http://localhost", "https://example.com", "nubit.io"] {
+            let site = App {
+                domain: domain.into(),
+                ..app.clone()
+            };
+            assert_eq!(upstream_snippet_name(&site), None, "{domain}");
+        }
+        let path_with_scheme = App {
+            domain: "https://nubit.io/vinka".into(),
+            ..app.clone()
+        };
+        assert!(upstream_snippet_name(&path_with_scheme).is_some());
     }
 
     #[test]
