@@ -15,6 +15,7 @@
 - `caddy bootstrap` para agregar `import hostingctl.caddy` al Caddyfile principal.
 - `caddy apply` con backup y validación antes de reload.
 - Cada sitio reintenta el upstream hasta 15 s (reinicios cortos no dan 502) y, si sigue caído, muestra una página "Estamos actualizando el sitio" (JSON si el cliente pide `application/json`), manteniendo el status 502/503/504.
+- Cada sitio deja log de acceso en JSON en `/data/logs/access.log` (volumen de datos de Caddy), rotado a 100 MiB y guardado 90 días. Caddy solo registra los sitios con `log`, así que los sitios escritos a mano en el Caddyfile deben llevar `import hostingctl_access_log`; un sitio sin él no deja rastro.
 - DB servers sin secretos en SQLite.
 - Credenciales DB por env var o `config.toml`; env var tiene prioridad.
 - MariaDB/MySQL: crear databases, crear usuarios, grants, provision, reset password, backup y restore local.
@@ -238,7 +239,7 @@ handle @vinka {
 }
 ```
 
-Cabeceras, orden de rutas y el resto del sitio siguen en el Caddyfile; los deploys solo cambian el upstream del snippet. La página de actualización (`hostingctl_resilience`) es por sitio: agrégala con `import hostingctl_resilience` en el bloque del dominio si la quieres ahí.
+Cabeceras, orden de rutas y el resto del sitio siguen en el Caddyfile; los deploys solo cambian el upstream del snippet. La página de actualización (`hostingctl_resilience`) es por sitio: agrégala con `import hostingctl_resilience` en el bloque del dominio si la quieres ahí. El log de acceso (`hostingctl_access_log`) también: el bloque del dominio debe importarlo.
 
 ### Autorizar a GitHub Actions
 

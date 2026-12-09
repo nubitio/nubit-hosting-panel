@@ -11,6 +11,7 @@ pub fn render_block(apps: &[App], aliases: &[DomainAlias]) -> String {
     let mut out = String::new();
     out.push_str("# This file is managed by hostingctl. Do not edit manually.\n\n");
     out.push_str(RESILIENCE_SNIPPET);
+    out.push_str(ACCESS_LOG_SNIPPET);
     for app in apps {
         if let Some(snippet) = upstream_snippet_name(app) {
             // Ruta dentro de un sitio escrito a mano (p. ej. nubit.io/vinka): solo se
@@ -31,7 +32,7 @@ pub fn render_block(apps: &[App], aliases: &[DomainAlias]) -> String {
 
         for alias in redirect_aliases {
             out.push_str(&format!(
-                "# client: {client} app: {slug} canonical redirect\n{alias} {{\n  redir https://{canonical}{{uri}} permanent\n}}\n\n",
+                "# client: {client} app: {slug} canonical redirect\n{alias} {{\n  import {ACCESS_LOG_SNIPPET_NAME}\n  redir https://{canonical}{{uri}} permanent\n}}\n\n",
                 client = app.client_slug,
                 slug = app.slug,
                 alias = alias.domain,
@@ -48,7 +49,7 @@ pub fn render_block(apps: &[App], aliases: &[DomainAlias]) -> String {
         let hardening = render_wordpress_hardening(&app.upstream);
         let proxy = render_proxy(&app.upstream);
         out.push_str(&format!(
-            "# client: {client} app: {slug}\n{domains} {{\n  encode zstd gzip\n  import {RESILIENCE_SNIPPET_NAME}\n{hardening}{proxy}\n}}\n\n",
+            "# client: {client} app: {slug}\n{domains} {{\n  encode zstd gzip\n  import {ACCESS_LOG_SNIPPET_NAME}\n  import {RESILIENCE_SNIPPET_NAME}\n{hardening}{proxy}\n}}\n\n",
             client = app.client_slug,
             slug = app.slug,
             domains = domains,
@@ -130,6 +131,26 @@ const RESILIENCE_SNIPPET: &str = concat!(
     "</html>` {err.status_code}\n",
     "      }\n",
     "    }\n",
+    "  }\n",
+    "}\n\n",
+);
+
+const ACCESS_LOG_SNIPPET_NAME: &str = "hostingctl_access_log";
+
+/// Access log for every site, so an incident can be traced back through the proxy (SGSI: NC-011 found no proxy log).
+/// Caddy only logs the sites that carry a `log` directive, so every generated site imports this snippet and the
+/// hand-written sites of the Caddyfile can import it too. All sites share one JSON file in Caddy's data volume,
+/// rolled at 100 MiB and kept 90 days (client IPs are personal data: the retention is the SGSI's, not "forever").
+/// Caddy leaves the Authorization and Cookie headers out of access logs by default.
+const ACCESS_LOG_SNIPPET: &str = concat!(
+    "(hostingctl_access_log) {\n",
+    "  log {\n",
+    "    output file /data/logs/access.log {\n",
+    "      roll_size 100MiB\n",
+    "      roll_keep 30\n",
+    "      roll_keep_for 2160h\n",
+    "    }\n",
+    "    format json\n",
     "  }\n",
     "}\n\n",
 );
@@ -339,7 +360,7 @@ mod tests {
         );
 
         assert!(
-            rendered.contains("www.dimexa.com.pe {\n  redir https://dimexa.com.pe{uri} permanent")
+            rendered.contains("www.dimexa.com.pe {\n  import hostingctl_access_log\n  redir https://dimexa.com.pe{uri} permanent")
         );
         assert!(rendered.contains("dimexa.com.pe {\n  encode zstd gzip"));
         assert!(rendered.contains("reverse_proxy dimexa_wordpress:80"));
@@ -362,7 +383,7 @@ mod tests {
 
         assert_eq!(rendered.matches("(hostingctl_resilience) {").count(), 1);
         assert!(rendered.contains(
-            "porteroseguro.nubit.site {\n  encode zstd gzip\n  import hostingctl_resilience\n"
+            "porteroseguro.nubit.site {\n  encode zstd gzip\n  import hostingctl_access_log\n  import hostingctl_resilience\n"
         ));
         assert!(rendered.contains("lb_try_duration 15s"));
         assert!(rendered.contains("{err.status_code} in [502, 503, 504]"));
@@ -370,6 +391,43 @@ mod tests {
             !rendered.contains("{$"),
             "env placeholders are expanded at parse time"
         );
+    }
+
+    #[test]
+    fn render_block_logs_access_for_every_site_but_not_for_path_snippets() {
+        let site = App {
+            id: "app-1".into(),
+            client_slug: "dimexa".into(),
+            slug: "web".into(),
+            domain: "dimexa.com.pe".into(),
+            upstream: "dimexa_wordpress:80".into(),
+            notes: None,
+            created_at: Utc::now(),
+        };
+        let path_app = App {
+            id: "app-2".into(),
+            client_slug: "nubit".into(),
+            slug: "vinka-landing".into(),
+            domain: "nubit.io/vinka".into(),
+            upstream: "nubit_vinka-landing_live:80".into(),
+            notes: None,
+            created_at: Utc::now(),
+        };
+        let rendered = render_block(
+            &[site.clone(), path_app],
+            &[DomainAlias {
+                id: "alias-1".into(),
+                app_id: site.id.clone(),
+                domain: "www.dimexa.com.pe".into(),
+                created_at: Utc::now(),
+            }],
+        );
+
+        assert_eq!(rendered.matches("(hostingctl_access_log) {").count(), 1);
+        assert!(rendered.contains("output file /data/logs/access.log {"));
+        assert!(rendered.contains("roll_keep_for 2160h"));
+        // the site and its www redirect; the path app's snippet goes inside a hand-written site, which logs itself
+        assert_eq!(rendered.matches("import hostingctl_access_log").count(), 2);
     }
 
     #[test]
