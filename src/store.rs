@@ -29,6 +29,57 @@ pub struct DeployTarget {
     pub memory: Option<String>,
     /// Respaldar las bases de la app antes de pasarle tráfico a la versión nueva.
     pub backup_db: bool,
+    /// Redes Docker adicionales (p. ej. la del stack con la base de datos) a las
+    /// que se unen todos los contenedores de la app.
+    pub networks: Vec<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Contenedor que acompaña a la web y usa la misma imagen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoleKind {
+    /// Corre una vez con la imagen nueva antes de arrancar la web (p. ej.
+    /// migraciones); si falla, el deploy se cancela.
+    Task,
+    /// Proceso permanente (colas, scheduler, respaldos); se recrea con la imagen
+    /// nueva después del cambio de tráfico.
+    Worker,
+}
+
+impl RoleKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RoleKind::Task => "task",
+            RoleKind::Worker => "worker",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "task" => Ok(RoleKind::Task),
+            "worker" => Ok(RoleKind::Worker),
+            other => bail!("tipo de rol desconocido `{other}`; usa task o worker"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeployRole {
+    pub app_id: String,
+    /// Slug del rol; el contenedor se llama `<cliente>_<app>_<rol>`.
+    pub name: String,
+    pub kind: RoleKind,
+    /// Comando completo: el primer elemento reemplaza el entrypoint de la imagen.
+    pub command: Vec<String>,
+    pub volumes: Vec<String>,
+    pub memory: Option<String>,
+    /// HEALTHCHECK propio del worker; sin él se desactiva el de la imagen.
+    pub health_cmd: Option<String>,
+    /// Contenedor ajeno (p. ej. de Portainer) que este worker reemplaza: se
+    /// detiene, sin borrarlo, cuando arranca el worker nuevo.
+    pub replaces: Option<String>,
+    /// Tiempo máximo de una tarea, o de apagado ordenado de un worker.
+    pub timeout_secs: u64,
     pub created_at: DateTime<Utc>,
 }
 
@@ -247,6 +298,24 @@ const MIGRATIONS: &[&str] = &[
         key_id TEXT NOT NULL REFERENCES deploy_keys(id) ON DELETE CASCADE,
         app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
         PRIMARY KEY (key_id, app_id)
+    );
+    "#,
+    // v7 — apps de varios contenedores: redes extra y roles (tareas y workers)
+    r#"
+    ALTER TABLE deploy_targets ADD COLUMN networks TEXT NOT NULL DEFAULT '[]';
+
+    CREATE TABLE IF NOT EXISTS deploy_roles (
+        app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        command TEXT NOT NULL DEFAULT '[]',
+        volumes TEXT NOT NULL DEFAULT '[]',
+        memory TEXT,
+        health_cmd TEXT,
+        replaces TEXT,
+        timeout_secs INTEGER NOT NULL DEFAULT 600,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (app_id, name)
     );
     "#,
 ];
@@ -823,11 +892,12 @@ impl Store {
 impl Store {
     pub fn upsert_deploy_target(&self, target: &DeployTarget) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO deploy_targets (app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO deploy_targets (app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at, networks)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(app_id) DO UPDATE SET image = excluded.image, port = excluded.port,
                 health_path = excluded.health_path, health_timeout_secs = excluded.health_timeout_secs,
-                volumes = excluded.volumes, memory = excluded.memory, backup_db = excluded.backup_db",
+                volumes = excluded.volumes, memory = excluded.memory, backup_db = excluded.backup_db,
+                networks = excluded.networks",
             params![
                 target.app_id,
                 target.image,
@@ -838,6 +908,7 @@ impl Store {
                 target.memory,
                 target.backup_db,
                 target.created_at.to_rfc3339(),
+                serde_json::to_string(&target.networks)?,
             ],
         )?;
         Ok(())
@@ -845,30 +916,99 @@ impl Store {
 
     pub fn deploy_target(&self, app_id: &str) -> Result<Option<DeployTarget>> {
         let mut stmt = self.conn.prepare(
-            "SELECT app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at
+            "SELECT app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at, networks
              FROM deploy_targets WHERE app_id = ?1",
         )?;
         let mut rows = stmt.query_map([app_id], |row| {
             let volumes: String = row.get(5)?;
+            let networks: String = row.get(9)?;
             Ok(DeployTarget {
                 app_id: row.get(0)?,
                 image: row.get(1)?,
                 port: row.get(2)?,
                 health_path: row.get(3)?,
                 health_timeout_secs: row.get::<_, i64>(4)?.max(1) as u64,
-                volumes: serde_json::from_str(&volumes).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        5,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?,
+                volumes: json_column(5, &volumes)?,
                 memory: row.get(6)?,
                 backup_db: row.get(7)?,
+                networks: json_column(9, &networks)?,
                 created_at: parse_dt(row.get::<_, String>(8)?)?,
             })
         })?;
         Ok(rows.next().transpose()?)
+    }
+
+    pub fn put_deploy_role(&self, role: &DeployRole) -> Result<()> {
+        validate_slug(&role.name)?;
+        if matches!(role.name.as_str(), "blue" | "green") {
+            bail!("`{}` está reservado para los colores de la web", role.name);
+        }
+        if role.command.is_empty() {
+            bail!("el rol necesita un comando");
+        }
+        self.conn.execute(
+            "INSERT INTO deploy_roles (app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(app_id, name) DO UPDATE SET kind = excluded.kind, command = excluded.command,
+                volumes = excluded.volumes, memory = excluded.memory, health_cmd = excluded.health_cmd,
+                replaces = excluded.replaces, timeout_secs = excluded.timeout_secs",
+            params![
+                role.app_id,
+                role.name,
+                role.kind.as_str(),
+                serde_json::to_string(&role.command)?,
+                serde_json::to_string(&role.volumes)?,
+                role.memory,
+                role.health_cmd,
+                role.replaces,
+                role.timeout_secs as i64,
+                role.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_deploy_role(&self, app_id: &str, name: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "DELETE FROM deploy_roles WHERE app_id = ?1 AND name = ?2",
+            params![app_id, name],
+        )?;
+        if changed == 0 {
+            bail!("rol no encontrado: {name}");
+        }
+        Ok(())
+    }
+
+    /// Roles de la app en orden de nombre: las tareas corren en ese orden.
+    pub fn list_deploy_roles(&self, app_id: &str) -> Result<Vec<DeployRole>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at
+             FROM deploy_roles WHERE app_id = ?1 ORDER BY name",
+        )?;
+        let rows = stmt.query_map([app_id], |row| {
+            let kind: String = row.get(2)?;
+            let command: String = row.get(3)?;
+            let volumes: String = row.get(4)?;
+            Ok(DeployRole {
+                app_id: row.get(0)?,
+                name: row.get(1)?,
+                kind: RoleKind::parse(&kind).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        e.into(),
+                    )
+                })?,
+                command: json_column(3, &command)?,
+                volumes: json_column(4, &volumes)?,
+                memory: row.get(5)?,
+                health_cmd: row.get(6)?,
+                replaces: row.get(7)?,
+                timeout_secs: row.get::<_, i64>(8)?.max(1) as u64,
+                created_at: parse_dt(row.get::<_, String>(9)?)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn start_deploy(
@@ -1067,6 +1207,12 @@ pub fn convention_names(client: &str, app: &str, env: &str) -> Result<(String, S
     ))
 }
 
+fn json_column(index: usize, raw: &str) -> rusqlite::Result<Vec<String>> {
+    serde_json::from_str(raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
 fn parse_dt(raw: String) -> rusqlite::Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(&raw)
         .map(|dt| dt.with_timezone(&Utc))
@@ -1195,13 +1341,55 @@ mod tests {
                 volumes: vec!["/srv/web:/data".into()],
                 memory: Some("512m".into()),
                 backup_db: true,
+                networks: vec!["web_default".into()],
                 created_at: Utc::now(),
             })
             .unwrap();
         let target = store.deploy_target(&app.id).unwrap().unwrap();
         assert_eq!(target.port, 8080);
         assert_eq!(target.volumes, vec!["/srv/web:/data"]);
+        assert_eq!(target.networks, vec!["web_default"]);
         assert!(target.backup_db);
+
+        let role = |name: &str, kind| DeployRole {
+            app_id: app.id.clone(),
+            name: name.into(),
+            kind,
+            command: vec![
+                "php".into(),
+                "bin/console".into(),
+                "messenger:consume".into(),
+            ],
+            volumes: vec![],
+            memory: Some("256m".into()),
+            health_cmd: None,
+            replaces: Some("web-worker-1".into()),
+            timeout_secs: 30,
+            created_at: Utc::now(),
+        };
+        store
+            .put_deploy_role(&role("worker", RoleKind::Worker))
+            .unwrap();
+        store
+            .put_deploy_role(&role("migrate", RoleKind::Task))
+            .unwrap();
+        assert!(
+            store
+                .put_deploy_role(&role("blue", RoleKind::Worker))
+                .is_err()
+        );
+        let mut no_command = role("cron", RoleKind::Worker);
+        no_command.command.clear();
+        assert!(store.put_deploy_role(&no_command).is_err());
+        let roles = store.list_deploy_roles(&app.id).unwrap();
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles[0].name, "migrate");
+        assert_eq!(roles[0].kind, RoleKind::Task);
+        assert_eq!(roles[1].command[2], "messenger:consume");
+        assert_eq!(roles[1].replaces.as_deref(), Some("web-worker-1"));
+        store.delete_deploy_role(&app.id, "migrate").unwrap();
+        assert!(store.delete_deploy_role(&app.id, "migrate").is_err());
+        assert_eq!(store.list_deploy_roles(&app.id).unwrap().len(), 1);
 
         let first = store
             .start_deploy(&app.id, "img:1", "c_blue", "me")

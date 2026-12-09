@@ -5,6 +5,12 @@
 //! espera su health check, apunta Caddy al contenedor nuevo y recién entonces
 //! detiene el anterior. Si algo falla antes del cambio de Caddy, el contenedor
 //! nuevo se elimina y la versión anterior sigue sirviendo.
+//!
+//! Una app puede tener además roles con la misma imagen: tareas (p. ej.
+//! migraciones) que corren una vez antes de arrancar la web, y workers
+//! (`<cliente>_<app>_<rol>`) que se recrean con la imagen nueva después del
+//! cambio de tráfico. La base de datos y otros servicios con estado no los
+//! maneja el deploy: los contenedores se unen a sus redes (`networks`).
 
 use std::{
     fs,
@@ -22,11 +28,13 @@ use crate::{
     backup, caddy,
     config::Config,
     docker,
-    store::{App, DeployKey, DeployTarget, Store},
+    store::{App, DeployKey, DeployRole, DeployTarget, RoleKind, Store},
 };
 
 /// Label que marca un contenedor como propio de hostingctl; su valor es el id de la app.
 const OWNER_LABEL: &str = "io.nubit.hostingctl.app";
+/// Label con el rol del contenedor (`web` o el nombre del rol).
+const ROLE_LABEL: &str = "io.nubit.hostingctl.role";
 /// Tiempo que el contenedor debe seguir corriendo cuando no hay health check.
 const STABLE_WITHOUT_HEALTHCHECK: Duration = Duration::from_secs(5);
 /// Margen para que terminen las peticiones en curso antes de detener la versión anterior.
@@ -68,7 +76,19 @@ pub fn run(
         app.client_slug, app.slug, image_ref, plan.next
     );
 
-    match execute(cfg, store, &app, &target, &plan, image_ref, opts) {
+    let roles = store.list_deploy_roles(&app.id)?;
+    let mut switched = false;
+    match execute(
+        cfg,
+        store,
+        &app,
+        &target,
+        &roles,
+        &plan,
+        image_ref,
+        opts,
+        &mut switched,
+    ) {
         Ok(()) => {
             store.finish_deploy(&record.id, "succeeded", None)?;
             println!("✓ deploy listo: {} sirve {}", plan.next, image_ref);
@@ -83,7 +103,14 @@ pub fn run(
         }
         Err(err) => {
             store.finish_deploy(&record.id, "failed", Some(&format!("{err:#}")))?;
-            Err(err.wrap_err(format!("deploy fallido; {} sigue sirviendo", app.upstream)))
+            if switched {
+                Err(err.wrap_err(format!(
+                    "deploy incompleto: la web ya sirve {image_ref} desde {}, pero falló un worker",
+                    plan.next
+                )))
+            } else {
+                Err(err.wrap_err(format!("deploy fallido; {} sigue sirviendo", app.upstream)))
+            }
         }
     }
 }
@@ -110,14 +137,17 @@ fn rollback_candidate(history: &[crate::store::Deploy], image: &str) -> Option<S
         .map(|d| d.image_ref.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute(
     cfg: &Config,
     store: &Store,
     app: &App,
     target: &DeployTarget,
+    roles: &[DeployRole],
     plan: &Plan,
     image_ref: &str,
     opts: &Options,
+    switched: &mut bool,
 ) -> Result<()> {
     println!("→ descargando imagen");
     ensure_image(cfg, image_ref, &target.image, opts.registry.as_ref())?;
@@ -125,6 +155,12 @@ fn execute(
     if target.backup_db {
         println!("→ respaldando bases de la app");
         backup_app_databases(cfg, store, app)?;
+    }
+
+    for role in roles.iter().filter(|r| r.kind == RoleKind::Task) {
+        println!("→ tarea {}", role.name);
+        run_task(cfg, app, target, role, image_ref)
+            .wrap_err_with(|| format!("la tarea {} falló", role.name))?;
     }
 
     println!("→ iniciando {}", plan.next);
@@ -139,10 +175,11 @@ fn execute(
         let _ = remove_container(&plan.next);
         return Err(err);
     }
+    *switched = true;
 
-    // Desde aquí la versión nueva ya recibe tráfico: los errores solo se avisan.
+    // Desde aquí la versión nueva ya recibe tráfico: no se vuelve atrás.
     match &plan.current {
-        Current::Ours(old) => {
+        Current::Ours(old) if container_label(old, OWNER_LABEL).is_some() => {
             thread::sleep(DRAIN);
             println!("→ deteniendo {old}");
             if let Err(err) = docker_quiet(&["stop", "-t", "30", old]) {
@@ -152,7 +189,143 @@ fn execute(
         Current::Foreign(old) => println!(
             "nota: {old} no lo gestiona hostingctl y sigue corriendo; detenlo (p. ej. su stack de Portainer) cuando confirmes el deploy"
         ),
-        Current::None => {}
+        Current::Ours(_) | Current::None => {}
+    }
+
+    let mut failed = Vec::new();
+    for role in roles.iter().filter(|r| r.kind == RoleKind::Worker) {
+        println!("→ worker {}", role.name);
+        if let Err(err) = replace_worker(cfg, app, target, role, image_ref) {
+            eprintln!("error: worker {}: {err:#}", role.name);
+            failed.push(role.name.clone());
+        }
+    }
+    if !failed.is_empty() {
+        bail!("workers sin arrancar: {}", failed.join(", "));
+    }
+    Ok(())
+}
+
+fn container_base(app: &App) -> String {
+    format!("{}_{}", app.client_slug, app.slug)
+}
+
+pub fn role_container(app: &App, role: &str) -> String {
+    format!("{}_{role}", container_base(app))
+}
+
+/// Corre la tarea en primer plano con su salida visible (también por SSH) y
+/// la elimina al terminar.
+fn run_task(
+    cfg: &Config,
+    app: &App,
+    target: &DeployTarget,
+    role: &DeployRole,
+    image_ref: &str,
+) -> Result<()> {
+    let name = role_container(app, &role.name);
+    remove_container(&name)?;
+    ensure_networks(cfg, target)?;
+    let args = role_args(cfg, app, target, role, &name, image_ref);
+    let mut child = Command::new("docker")
+        .args(&args)
+        .stdin(Stdio::null())
+        .spawn()
+        .wrap_err("no se pudo ejecutar docker")?;
+    let deadline = Instant::now() + Duration::from_secs(role.timeout_secs);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            let _ = remove_container(&name);
+            bail!("terminó con {status}");
+        }
+        if Instant::now() >= deadline {
+            let _ = remove_container(&name);
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("no terminó en {}s", role.timeout_secs);
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Detiene el worker anterior (y el contenedor ajeno que reemplaza) antes de
+/// arrancar el nuevo: dos schedulers a la vez repetirían trabajos.
+fn replace_worker(
+    cfg: &Config,
+    app: &App,
+    target: &DeployTarget,
+    role: &DeployRole,
+    image_ref: &str,
+) -> Result<()> {
+    let name = role_container(app, &role.name);
+    let grace = role.timeout_secs.to_string();
+    if container_label(&name, OWNER_LABEL).is_some() {
+        let _ = docker_quiet(&["stop", "-t", &grace, &name]);
+    }
+    remove_container(&name)?;
+    if let Some(old) = &role.replaces
+        && container_label(old, OWNER_LABEL).as_deref() == Some("")
+        && docker_output(&["inspect", "--format", "{{.State.Running}}", old])
+            .is_ok_and(|running| running == "true")
+    {
+        println!("  deteniendo {old} (lo reemplaza {name})");
+        docker_quiet(&["stop", "-t", &grace, old])
+            .wrap_err_with(|| format!("no se pudo detener {old}"))?;
+    }
+    ensure_networks(cfg, target)?;
+    let args = role_args(cfg, app, target, role, &name, image_ref);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    docker_quiet(&args).wrap_err("docker run falló")?;
+    let since = Instant::now();
+    while since.elapsed() < STABLE_WITHOUT_HEALTHCHECK {
+        let status = docker_output(&["inspect", "--format", "{{.State.Status}}", &name])?;
+        if status != "running" {
+            let logs = container_logs(&name);
+            // Detenerlo evita un ciclo de reinicios; queda para revisar sus logs.
+            let _ = docker_quiet(&["stop", "-t", "5", &name]);
+            bail!(
+                "el contenedor no se mantuvo arriba ({status}); queda detenido. Últimos logs:\n{logs}"
+            );
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    println!("  {name} corriendo");
+    Ok(())
+}
+
+/// Elimina el contenedor solo si es de esta app; uno ajeno con el mismo nombre no se toca.
+pub fn remove_owned_container(name: &str, app_id: &str) -> Result<()> {
+    match container_label(name, OWNER_LABEL) {
+        Some(owner) if owner == app_id => {
+            let _ = docker_quiet(&["stop", "-t", "30", name]);
+            remove_container(name)?;
+            println!("contenedor {name} eliminado");
+        }
+        Some(_) => println!("nota: {name} no es de esta app; no se tocó"),
+        None => {}
+    }
+    Ok(())
+}
+
+/// Valor del label, `Some("")` si el contenedor existe sin él, `None` si no existe.
+fn container_label(name: &str, label: &str) -> Option<String> {
+    docker_output(&[
+        "inspect",
+        "--format",
+        &format!("{{{{index .Config.Labels \"{label}\"}}}}"),
+        name,
+    ])
+    .ok()
+}
+
+fn ensure_networks(cfg: &Config, target: &DeployTarget) -> Result<()> {
+    docker::ensure_network(&cfg.deploy_network)?;
+    for network in &target.networks {
+        docker_quiet(&["network", "inspect", network])
+            .wrap_err_with(|| format!("la red {network} no existe"))?;
     }
     Ok(())
 }
@@ -165,7 +338,7 @@ fn start_and_check(
     image_ref: &str,
 ) -> Result<()> {
     remove_container(name)?;
-    docker::ensure_network(&cfg.deploy_network)?;
+    ensure_networks(cfg, target)?;
     let args = run_args(cfg, app, target, name, image_ref);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     docker_quiet(&args).wrap_err("docker run falló")?;
@@ -255,7 +428,7 @@ struct Plan {
 }
 
 fn plan_containers(app: &App) -> Plan {
-    let base = format!("{}_{}", app.client_slug, app.slug);
+    let base = container_base(app);
     let blue = format!("{base}_blue");
     let green = format!("{base}_green");
     match docker::container_name_from_upstream(&app.upstream) {
@@ -284,22 +457,26 @@ fn env_file(cfg: &Config, app: &App) -> PathBuf {
         .join(format!("{}.env", app.slug))
 }
 
-fn run_args(
-    cfg: &Config,
+/// Variables solo para un rol, sumadas a las de la app (p. ej. la contraseña del
+/// dueño de la base, que la web no debe ver).
+pub fn role_env_file(cfg: &Config, app: &App, role: &str) -> PathBuf {
+    cfg.deploy_env_dir
+        .join(&app.client_slug)
+        .join(format!("{}.{role}.env", app.slug))
+}
+
+/// Argumentos comunes de `docker run`: nombre, labels, logs, memoria, env y volúmenes.
+fn base_args(
     app: &App,
-    target: &DeployTarget,
+    role: &str,
     name: &str,
-    image_ref: &str,
+    memory: Option<&str>,
+    env_files: &[PathBuf],
+    volumes: &[String],
 ) -> Vec<String> {
     let mut args: Vec<String> = [
-        "run",
-        "-d",
         "--name",
         name,
-        "--network",
-        &cfg.deploy_network,
-        "--restart",
-        "unless-stopped",
         "--log-opt",
         "max-size=10m",
         "--log-opt",
@@ -310,21 +487,123 @@ fn run_args(
     .collect();
     args.push("--label".into());
     args.push(format!("{OWNER_LABEL}={}", app.id));
-    if let Some(memory) = &target.memory {
+    args.push("--label".into());
+    args.push(format!("{ROLE_LABEL}={role}"));
+    if let Some(memory) = memory {
         args.push("--memory".into());
-        args.push(memory.clone());
+        args.push(memory.to_string());
     }
-    let env = env_file(cfg, app);
-    if env.exists() {
+    for env in env_files.iter().filter(|p| p.exists()) {
         args.push("--env-file".into());
         args.push(env.display().to_string());
     }
-    for volume in &target.volumes {
+    for volume in volumes {
         args.push("-v".into());
         args.push(volume.clone());
     }
+    args
+}
+
+fn run_args(
+    cfg: &Config,
+    app: &App,
+    target: &DeployTarget,
+    name: &str,
+    image_ref: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["run".into(), "-d".into()];
+    args.extend(base_args(
+        app,
+        "web",
+        name,
+        target.memory.as_deref(),
+        &[env_file(cfg, app)],
+        &target.volumes,
+    ));
+    args.extend(["--restart".into(), "unless-stopped".into()]);
+    // La web entra a la red de Caddy y a las del stack (base de datos, etc.).
+    for network in std::iter::once(&cfg.deploy_network).chain(&target.networks) {
+        args.push("--network".into());
+        args.push(network.clone());
+    }
     args.push(image_ref.to_string());
     args
+}
+
+fn role_args(
+    cfg: &Config,
+    app: &App,
+    target: &DeployTarget,
+    role: &DeployRole,
+    name: &str,
+    image_ref: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["run".into()];
+    match role.kind {
+        RoleKind::Task => args.push("--rm".into()),
+        RoleKind::Worker => args.extend(["-d".into(), "--restart".into(), "unless-stopped".into()]),
+    }
+    args.extend(base_args(
+        app,
+        &role.name,
+        name,
+        role.memory.as_deref(),
+        &[env_file(cfg, app), role_env_file(cfg, app, &role.name)],
+        &role.volumes,
+    ));
+    // Los roles no reciben tráfico: no entran a la red de Caddy salvo que la app
+    // no tenga otra.
+    let networks: Vec<&String> = if target.networks.is_empty() {
+        vec![&cfg.deploy_network]
+    } else {
+        target.networks.iter().collect()
+    };
+    for network in networks {
+        args.push("--network".into());
+        args.push(network.clone());
+    }
+    match &role.health_cmd {
+        Some(cmd) => {
+            args.push("--health-cmd".into());
+            args.push(cmd.clone());
+            args.extend(["--health-interval".into(), "5m".into()]);
+        }
+        None => args.push("--no-healthcheck".into()),
+    }
+    let (entrypoint, rest) = role
+        .command
+        .split_first()
+        .expect("put_deploy_role exige un comando");
+    args.push("--entrypoint".into());
+    args.push(entrypoint.clone());
+    args.push(image_ref.to_string());
+    args.extend(rest.iter().cloned());
+    args
+}
+
+/// `origen:destino[:opciones]` sin espacios.
+pub fn validate_volume(volume: &str) -> Result<()> {
+    if !volume.contains(':') || volume.chars().any(char::is_whitespace) {
+        bail!("volumen inválido `{volume}`; usa origen:destino[:ro]");
+    }
+    Ok(())
+}
+
+pub fn validate_memory(memory: &str) -> Result<()> {
+    if memory.is_empty() || !memory.chars().all(|c| c.is_ascii_alphanumeric()) {
+        bail!("memoria inválida `{memory}`; p. ej. 512m o 1g");
+    }
+    Ok(())
+}
+
+/// Nombres de red y de contenedor siguen la misma regla de Docker.
+pub fn validate_docker_name(kind: &str, name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    if !first_ok || !chars.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
+        bail!("{kind} inválido `{name}`");
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1036,6 +1315,157 @@ mod tests {
     }
 
     const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn config(env_dir: &Path) -> Config {
+        toml::from_str(&format!(
+            "data_dir = \"/tmp/x\"\ncaddyfile_path = \"/tmp/Caddyfile\"\ncaddy_managed_path = \"/tmp/m.caddy\"\ndeploy_env_dir = \"{}\"\n",
+            env_dir.display()
+        ))
+        .unwrap()
+    }
+
+    fn target(networks: &[&str]) -> DeployTarget {
+        DeployTarget {
+            app_id: "app-1".into(),
+            image: "ghcr.io/nubitio/web".into(),
+            port: 80,
+            health_path: Some("/".into()),
+            health_timeout_secs: 60,
+            volumes: vec!["web_data:/data".into()],
+            memory: Some("512m".into()),
+            backup_db: false,
+            networks: networks.iter().map(|n| n.to_string()).collect(),
+            created_at: Utc::now(),
+        }
+    }
+
+    fn role(name: &str, kind: RoleKind) -> DeployRole {
+        DeployRole {
+            app_id: "app-1".into(),
+            name: name.into(),
+            kind,
+            command: vec![
+                "php".into(),
+                "bin/console".into(),
+                "messenger:consume".into(),
+                "async".into(),
+            ],
+            volumes: vec![],
+            memory: Some("256m".into()),
+            health_cmd: None,
+            replaces: None,
+            timeout_secs: 30,
+            created_at: Utc::now(),
+        }
+    }
+
+    /// Valor del flag repetido (`--network a --network b` -> [a, b]).
+    fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
+        args.windows(2)
+            .filter(|w| w[0] == flag)
+            .map(|w| w[1].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn web_joins_caddy_and_stack_networks_with_only_the_app_env() {
+        let dir = std::env::temp_dir().join(format!("hostingctl-env-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("nubit")).unwrap();
+        fs::write(dir.join("nubit/web.env"), "A=1\n").unwrap();
+        fs::write(dir.join("nubit/web.migrate.env"), "DB_OWNER_PASSWORD=x\n").unwrap();
+        let cfg = config(&dir);
+        let args = run_args(
+            &cfg,
+            &app("x:80"),
+            &target(&["web_default"]),
+            "nubit_web_blue",
+            "img:1",
+        );
+        assert_eq!(
+            flag_values(&args, "--network"),
+            vec!["hosting", "web_default"]
+        );
+        assert_eq!(
+            flag_values(&args, "--env-file"),
+            vec![dir.join("nubit/web.env").display().to_string()]
+        );
+        assert!(flag_values(&args, "--label").contains(&"io.nubit.hostingctl.role=web"));
+        assert_eq!(args.last().unwrap(), "img:1");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn task_runs_attached_with_its_own_env_and_command_after_the_image() {
+        let dir = std::env::temp_dir().join(format!("hostingctl-env-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("nubit")).unwrap();
+        fs::write(dir.join("nubit/web.env"), "A=1\n").unwrap();
+        fs::write(dir.join("nubit/web.migrate.env"), "DB_OWNER_PASSWORD=x\n").unwrap();
+        let cfg = config(&dir);
+        let mut task = role("migrate", RoleKind::Task);
+        task.command = vec!["php".into(), "bin/setup".into()];
+        let args = role_args(
+            &cfg,
+            &app("x:80"),
+            &target(&["web_default"]),
+            &task,
+            "nubit_web_migrate",
+            "img:1",
+        );
+        assert!(args.contains(&"--rm".to_string()));
+        assert!(!args.contains(&"-d".to_string()));
+        assert_eq!(
+            flag_values(&args, "--env-file"),
+            vec![
+                dir.join("nubit/web.env").display().to_string(),
+                dir.join("nubit/web.migrate.env").display().to_string()
+            ]
+        );
+        // Sin tráfico: no entra a la red de Caddy si la app tiene la suya.
+        assert_eq!(flag_values(&args, "--network"), vec!["web_default"]);
+        assert!(args.contains(&"--no-healthcheck".to_string()));
+        assert_eq!(flag_values(&args, "--entrypoint"), vec!["php"]);
+        let image = args.iter().position(|a| a == "img:1").unwrap();
+        assert_eq!(&args[image + 1..], ["bin/setup"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worker_is_detached_restartable_and_keeps_its_healthcheck() {
+        let cfg = config(Path::new("/nonexistent"));
+        let mut worker = role("backup", RoleKind::Worker);
+        worker.health_cmd = Some("test -f /backups/.last-success".into());
+        let args = role_args(
+            &cfg,
+            &app("x:80"),
+            &target(&[]),
+            &worker,
+            "nubit_web_backup",
+            "img:1",
+        );
+        assert!(args.contains(&"-d".to_string()));
+        assert_eq!(flag_values(&args, "--restart"), vec!["unless-stopped"]);
+        assert_eq!(flag_values(&args, "--network"), vec!["hosting"]);
+        assert_eq!(
+            flag_values(&args, "--health-cmd"),
+            vec!["test -f /backups/.last-success"]
+        );
+        assert!(flag_values(&args, "--env-file").is_empty());
+        assert_eq!(flag_values(&args, "--memory"), vec!["256m"]);
+    }
+
+    #[test]
+    fn docker_names_volumes_and_memory_are_validated() {
+        assert!(validate_docker_name("red", "vinka_default").is_ok());
+        assert!(validate_docker_name("red", "vinka-worker-1").is_ok());
+        assert!(validate_docker_name("red", "-x").is_err());
+        assert!(validate_docker_name("red", "a b").is_err());
+        assert!(validate_docker_name("red", "").is_err());
+        assert!(validate_volume("vinka_backups:/backups").is_ok());
+        assert!(validate_volume("/backups").is_err());
+        assert!(validate_memory("256m").is_ok());
+        assert!(validate_memory("").is_err());
+        assert!(validate_memory("1 g").is_err());
+    }
 
     #[test]
     fn image_ref_must_belong_to_the_configured_image() {

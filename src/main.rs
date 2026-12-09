@@ -148,6 +148,47 @@ enum DeploySubcommand {
         /// Respaldar las bases de la app antes de arrancar la versión nueva
         #[arg(long)]
         backup_db: bool,
+        /// Red Docker extra para todos los contenedores (p. ej. la del stack con la base); repetible
+        #[arg(long = "network")]
+        networks: Vec<String>,
+    },
+    /// Agregar o reemplazar un rol: tarea antes del deploy o worker después (misma imagen)
+    #[command(
+        after_help = "Ejemplos:\n  hostingctl deploy role-set nubit vinka migrate --kind task -- php bin/setup\n  hostingctl deploy role-set nubit vinka worker --kind worker --memory 256m --replaces vinka-worker-1 -- php bin/console messenger:consume async\n\nVariables: las de la app más <env-dir>/<cliente>/<app>.<rol>.env (solo para ese rol)."
+    )]
+    RoleSet {
+        client: String,
+        slug: String,
+        role: String,
+        /// task: corre una vez antes de arrancar la web (si falla, no se despliega); worker: proceso permanente
+        #[arg(long)]
+        kind: String,
+        /// Volumen `origen:destino[:ro]`; repetible
+        #[arg(long = "volume")]
+        volumes: Vec<String>,
+        /// Límite de memoria, p. ej. 256m
+        #[arg(long)]
+        memory: Option<String>,
+        /// HEALTHCHECK del worker (comando de shell); sin él se desactiva el de la imagen
+        #[arg(long)]
+        health_cmd: Option<String>,
+        /// Contenedor ajeno (p. ej. de Portainer) que el worker reemplaza: se detiene al arrancar el nuevo
+        #[arg(long)]
+        replaces: Option<String>,
+        /// Segundos máximos de una tarea, o de apagado ordenado de un worker
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Comando completo tras `--`; el primer elemento reemplaza el entrypoint
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Quitar un rol y eliminar su contenedor
+    RoleDelete {
+        client: String,
+        slug: String,
+        role: String,
+        #[arg(long)]
+        yes: bool,
     },
     /// Desplegar una imagen (`<repo>:<tag>` o `<repo>@sha256:...`)
     Run {
@@ -1298,6 +1339,7 @@ fn main() -> Result<()> {
                 volumes,
                 memory,
                 backup_db,
+                networks,
             } => {
                 let app = find_app(&store, &client, &slug)?;
                 deploy::validate_image_repo(&image)?;
@@ -1307,14 +1349,13 @@ fn main() -> Result<()> {
                     bail!("--health-path debe empezar con / y no tener espacios");
                 }
                 for volume in &volumes {
-                    if !volume.contains(':') || volume.chars().any(char::is_whitespace) {
-                        bail!("volumen inválido `{volume}`; usa origen:destino[:ro]");
-                    }
+                    deploy::validate_volume(volume)?;
                 }
-                if let Some(memory) = &memory
-                    && !memory.chars().all(|c| c.is_ascii_alphanumeric())
-                {
-                    bail!("--memory inválido `{memory}`; p. ej. 512m o 1g");
+                if let Some(memory) = &memory {
+                    deploy::validate_memory(memory)?;
+                }
+                for network in &networks {
+                    deploy::validate_docker_name("red", network)?;
                 }
                 store.upsert_deploy_target(&store::DeployTarget {
                     app_id: app.id.clone(),
@@ -1325,6 +1366,7 @@ fn main() -> Result<()> {
                     volumes,
                     memory,
                     backup_db,
+                    networks,
                     created_at: chrono::Utc::now(),
                 })?;
                 println!("deploy configurado: {}/{}", client, slug);
@@ -1334,6 +1376,79 @@ fn main() -> Result<()> {
                     client,
                     slug
                 );
+            }
+            DeploySubcommand::RoleSet {
+                client,
+                slug,
+                role,
+                kind,
+                volumes,
+                memory,
+                health_cmd,
+                replaces,
+                timeout,
+                command,
+            } => {
+                let app = find_app(&store, &client, &slug)?;
+                if store.deploy_target(&app.id)?.is_none() {
+                    bail!("configura primero el deploy de la app con `hostingctl deploy setup`");
+                }
+                let kind = store::RoleKind::parse(&kind)?;
+                for volume in &volumes {
+                    deploy::validate_volume(volume)?;
+                }
+                if let Some(memory) = &memory {
+                    deploy::validate_memory(memory)?;
+                }
+                if let Some(old) = &replaces {
+                    if kind == store::RoleKind::Task {
+                        bail!("--replaces es solo para workers");
+                    }
+                    deploy::validate_docker_name("contenedor", old)?;
+                }
+                if health_cmd.is_some() && kind == store::RoleKind::Task {
+                    bail!("--health-cmd es solo para workers");
+                }
+                let default_timeout = match kind {
+                    store::RoleKind::Task => 600,
+                    store::RoleKind::Worker => 30,
+                };
+                store.put_deploy_role(&store::DeployRole {
+                    app_id: app.id.clone(),
+                    name: role.clone(),
+                    kind,
+                    command,
+                    volumes,
+                    memory,
+                    health_cmd,
+                    replaces,
+                    timeout_secs: timeout.unwrap_or(default_timeout),
+                    created_at: chrono::Utc::now(),
+                })?;
+                println!(
+                    "rol {} ({}) configurado para {}/{}; se aplica en el próximo deploy",
+                    role,
+                    kind.as_str(),
+                    client,
+                    slug
+                );
+                println!(
+                    "env extra: {} (opcional, chmod 600)",
+                    deploy::role_env_file(&cfg, &app, &role).display()
+                );
+            }
+            DeploySubcommand::RoleDelete {
+                client,
+                slug,
+                role,
+                yes,
+            } => {
+                require_yes(yes, "deploy role-delete")?;
+                let app = find_app(&store, &client, &slug)?;
+                store.delete_deploy_role(&app.id, &role)?;
+                let container = deploy::role_container(&app, &role);
+                deploy::remove_owned_container(&container, &app.id)?;
+                println!("rol {} eliminado de {}/{}", role, client, slug);
             }
             DeploySubcommand::Run {
                 client,
@@ -1379,7 +1494,22 @@ fn main() -> Result<()> {
                                 .unwrap_or("(running / HEALTHCHECK)"),
                             t.health_timeout_secs
                         );
+                        if !t.networks.is_empty() {
+                            println!("redes:   {}", t.networks.join(", "));
+                        }
                         println!("serving: {}", app.upstream);
+                        for role in store.list_deploy_roles(&app.id)? {
+                            println!(
+                                "rol:     {} [{}] {}{}",
+                                role.name,
+                                role.kind.as_str(),
+                                role.command.join(" "),
+                                role.replaces
+                                    .as_deref()
+                                    .map(|r| format!(" (reemplaza {r})"))
+                                    .unwrap_or_default()
+                            );
+                        }
                         println!();
                     }
                     None => println!("sin deploy configurado\n"),
