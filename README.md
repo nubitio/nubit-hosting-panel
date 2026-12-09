@@ -191,11 +191,12 @@ hostingctl deploy setup vinka web \
 - Volúmenes: `--volume /opt/hosting/data/vinka:/app/var` (repetible).
 - Sin `--health-path` se usa el `HEALTHCHECK` de la imagen; sin ninguno de los dos, solo se verifica que el contenedor siga corriendo 5 s.
 - La app corre en la red `deploy_network` (por defecto `hosting`), la misma que Caddy.
+- Durante el cambio corren dos webs a la vez con los mismos volúmenes. Un archivo que solo un proceso puede abrir rompe el arranque de la nueva (p. ej. Mercure de FrankenPHP guarda su historial en `/data/caddy/mercure.db`): no montes ese volumen en la web; el deploy falla sin cortar el tráfico si pasa.
 - Si la app hoy la sirve otro contenedor (p. ej. un stack de Portainer), el primer deploy toma el tráfico y deja el anterior corriendo: detenlo tú cuando confirmes.
 
 ### Apps de varios contenedores
 
-La base de datos, Redis o Mercure no los toca el deploy: siguen en su stack (compose) y los contenedores de la app se unen a su red con `--network` en `deploy setup` (repetible). La web entra además a la red de Caddy; los roles, solo a las redes de la app.
+La base de datos, Redis o Mercure no los toca el deploy: siguen en su stack (compose) y los contenedores de la app se unen a su red con `--network` en `deploy setup` (repetible). La web entra además a la red de Caddy; los roles, solo a las redes de la app. Si el resto del stack llama a la web por su nombre de servicio (p. ej. `http://php/.well-known/mercure`), agrega `--network-alias php`: la web lo tiene en las redes del stack, no en la de Caddy.
 
 Lo que usa la misma imagen que la web se declara como roles:
 

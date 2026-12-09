@@ -32,6 +32,9 @@ pub struct DeployTarget {
     /// Redes Docker adicionales (p. ej. la del stack con la base de datos) a las
     /// que se unen todos los contenedores de la app.
     pub networks: Vec<String>,
+    /// Nombres extra de la web en esas redes (p. ej. el nombre del servicio en
+    /// el compose, `php`, que usan los workers para llegar a ella).
+    pub aliases: Vec<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -320,6 +323,10 @@ const MIGRATIONS: &[&str] = &[
         created_at TEXT NOT NULL,
         PRIMARY KEY (app_id, name)
     );
+    "#,
+    // v8 — alias de la web en las redes del stack
+    r#"
+    ALTER TABLE deploy_targets ADD COLUMN aliases TEXT NOT NULL DEFAULT '[]';
     "#,
 ];
 
@@ -895,12 +902,12 @@ impl Store {
 impl Store {
     pub fn upsert_deploy_target(&self, target: &DeployTarget) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO deploy_targets (app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at, networks)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO deploy_targets (app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at, networks, aliases)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(app_id) DO UPDATE SET image = excluded.image, port = excluded.port,
                 health_path = excluded.health_path, health_timeout_secs = excluded.health_timeout_secs,
                 volumes = excluded.volumes, memory = excluded.memory, backup_db = excluded.backup_db,
-                networks = excluded.networks",
+                networks = excluded.networks, aliases = excluded.aliases",
             params![
                 target.app_id,
                 target.image,
@@ -912,6 +919,7 @@ impl Store {
                 target.backup_db,
                 target.created_at.to_rfc3339(),
                 serde_json::to_string(&target.networks)?,
+                serde_json::to_string(&target.aliases)?,
             ],
         )?;
         Ok(())
@@ -919,12 +927,13 @@ impl Store {
 
     pub fn deploy_target(&self, app_id: &str) -> Result<Option<DeployTarget>> {
         let mut stmt = self.conn.prepare(
-            "SELECT app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at, networks
+            "SELECT app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at, networks, aliases
              FROM deploy_targets WHERE app_id = ?1",
         )?;
         let mut rows = stmt.query_map([app_id], |row| {
             let volumes: String = row.get(5)?;
             let networks: String = row.get(9)?;
+            let aliases: String = row.get(10)?;
             Ok(DeployTarget {
                 app_id: row.get(0)?,
                 image: row.get(1)?,
@@ -935,6 +944,7 @@ impl Store {
                 memory: row.get(6)?,
                 backup_db: row.get(7)?,
                 networks: json_column(9, &networks)?,
+                aliases: json_column(10, &aliases)?,
                 created_at: parse_dt(row.get::<_, String>(8)?)?,
             })
         })?;
@@ -1347,6 +1357,7 @@ mod tests {
                 memory: Some("512m".into()),
                 backup_db: true,
                 networks: vec!["web_default".into()],
+                aliases: vec!["php".into()],
                 created_at: Utc::now(),
             })
             .unwrap();
@@ -1354,6 +1365,7 @@ mod tests {
         assert_eq!(target.port, 8080);
         assert_eq!(target.volumes, vec!["/srv/web:/data"]);
         assert_eq!(target.networks, vec!["web_default"]);
+        assert_eq!(target.aliases, vec!["php"]);
         assert!(target.backup_db);
 
         let role = |name: &str, kind| DeployRole {
