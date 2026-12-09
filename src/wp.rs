@@ -6,7 +6,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use color_eyre::eyre::{Context, Result, bail};
+use color_eyre::eyre::{Context, Result, bail, eyre};
 
 use crate::{
     backup, caddy,
@@ -26,7 +26,7 @@ impl ProvisionMode {
         match raw {
             "fresh" => Ok(Self::Fresh),
             "existing" => Ok(Self::Existing),
-            _ => bail!("mode inválido `{}`; usa fresh o existing", raw),
+            _ => Err(eyre!("mode inválido `{}`; usa fresh o existing", raw)),
         }
     }
 }

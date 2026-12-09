@@ -13,7 +13,7 @@ pub fn check_connection(cfg: &Config, server: &DbServer) -> Result<()> {
     match server.kind.as_str() {
         "mariadb" | "mysql" => mariadb_check_connection(cfg, server),
         "mssql" => mssql::check_connection(cfg, server),
-        k => bail!("DB kind no soportado: {}", k),
+        k => Err(eyre!("DB kind no soportado: {}", k)),
     }
 }
 
@@ -21,7 +21,7 @@ pub fn create_database(cfg: &Config, server: &DbServer, name: &str) -> Result<()
     match server.kind.as_str() {
         "mariadb" | "mysql" => mariadb_create_database(cfg, server, name),
         "mssql" => mssql::create_database(cfg, server, name),
-        k => bail!("DB kind no soportado: {}", k),
+        k => Err(eyre!("DB kind no soportado: {}", k)),
     }
 }
 
@@ -35,7 +35,7 @@ pub fn create_user(
     match server.kind.as_str() {
         "mariadb" | "mysql" => mariadb_create_user(cfg, server, username, host, password),
         "mssql" => mssql::create_login(cfg, server, username, password),
-        k => bail!("DB kind no soportado: {}", k),
+        k => Err(eyre!("DB kind no soportado: {}", k)),
     }
 }
 
@@ -49,7 +49,7 @@ pub fn reset_password(
     match server.kind.as_str() {
         "mariadb" | "mysql" => mariadb_reset_password(cfg, server, username, host, password),
         "mssql" => mssql::reset_password(cfg, server, username, password),
-        k => bail!("DB kind no soportado: {}", k),
+        k => Err(eyre!("DB kind no soportado: {}", k)),
     }
 }
 
@@ -87,7 +87,7 @@ pub fn grant_all(
             db_name,
             username,
         ),
-        k => bail!("DB kind no soportado: {}", k),
+        k => Err(eyre!("DB kind no soportado: {}", k)),
     }
 }
 
@@ -150,7 +150,7 @@ pub fn provision(
                 password,
             })
         }
-        k => bail!("DB kind no soportado: {}", k),
+        k => Err(eyre!("DB kind no soportado: {}", k)),
     }
 }
 

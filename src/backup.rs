@@ -39,7 +39,7 @@ pub fn backup(cfg: &Config, server: &DbServer, database: &str, out_dir: &Path) -
     match server.kind.as_str() {
         "mariadb" | "mysql" => mariadb_backup(cfg, server, database, out_dir),
         "mssql" => mssql_backup(cfg, server, database, out_dir),
-        k => bail!("DB kind no soportado para backup: {}", k),
+        k => Err(eyre!("DB kind no soportado para backup: {}", k)),
     }
 }
 
@@ -47,7 +47,7 @@ pub fn restore(cfg: &Config, server: &DbServer, database: &str, dump_path: &Path
     match server.kind.as_str() {
         "mariadb" | "mysql" => mariadb_restore(cfg, server, database, dump_path),
         "mssql" => mssql_restore(cfg, server, database, dump_path),
-        k => bail!("DB kind no soportado para restore: {}", k),
+        k => Err(eyre!("DB kind no soportado para restore: {}", k)),
     }
 }
 
@@ -60,7 +60,7 @@ pub fn dry_run_restore(
     match server.kind.as_str() {
         "mariadb" | "mysql" => mariadb_dry_run(cfg, server, database, dump_path),
         "mssql" => mssql_dry_run(server, database, dump_path),
-        k => bail!("DB kind no soportado para dry-run: {}", k),
+        k => Err(eyre!("DB kind no soportado para dry-run: {}", k)),
     }
 }
 
