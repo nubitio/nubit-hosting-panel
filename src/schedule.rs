@@ -2,96 +2,148 @@ use std::{fs, path::Path, process::Command};
 
 use color_eyre::eyre::{Context, Result, bail, eyre};
 
-const SERVICE_NAME: &str = "hostingctl-backup";
-const SERVICE_PATH: &str = "/etc/systemd/system/hostingctl-backup.service";
-const TIMER_PATH: &str = "/etc/systemd/system/hostingctl-backup.timer";
+/// Una tarea programada de hostingctl: un `.service` oneshot más su `.timer`.
+pub struct Job {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Retraso aleatorio para no pegarle a la misma hora a recursos compartidos.
+    pub randomized_delay_secs: u32,
+}
+
+pub const BACKUP: Job = Job {
+    name: "hostingctl-backup",
+    description: "Automatic DB Backups",
+    randomized_delay_secs: 300,
+};
+
+pub const UPDATE: Job = Job {
+    name: "hostingctl-update",
+    description: "Auto-update",
+    randomized_delay_secs: 1800,
+};
+
+impl Job {
+    fn service_path(&self) -> String {
+        format!("/etc/systemd/system/{}.service", self.name)
+    }
+
+    fn timer_path(&self) -> String {
+        format!("/etc/systemd/system/{}.timer", self.name)
+    }
+}
 
 pub struct TimerStatus {
     pub service_path: String,
     pub timer_path: String,
     pub enabled: bool,
     pub last_run: Option<String>,
+    pub last_result: Option<String>,
     pub next_run: Option<String>,
 }
 
 pub fn install(schedule: &str, backup_dir: &Path, binary_path: &str) -> Result<()> {
-    validate_schedule(schedule)?;
-
     let out_dir = backup_dir
         .canonicalize()
         .unwrap_or_else(|_| backup_dir.to_path_buf());
-    let out_dir = out_dir.display();
+    install_job(
+        &BACKUP,
+        schedule,
+        &format!("{binary_path} db backup-all --out {}", out_dir.display()),
+    )
+}
+
+pub fn uninstall() -> Result<()> {
+    uninstall_job(&BACKUP)
+}
+
+pub fn status() -> Result<TimerStatus> {
+    job_status(&BACKUP)
+}
+
+pub fn install_job(job: &Job, schedule: &str, exec_start: &str) -> Result<()> {
+    validate_schedule(schedule)?;
+    let name = job.name;
+    let description = job.description;
+    let delay = job.randomized_delay_secs;
 
     let service = format!(
         r#"[Unit]
-Description=Nubit Hosting Panel — Automatic DB Backups
+Description=Nubit Hosting Panel — {description}
 Documentation=https://github.com/nubitio/nubit-hosting-panel
-After=docker.service network.target
-Wants=docker.service
+After=docker.service network-online.target
+Wants=docker.service network-online.target
 
 [Service]
 Type=oneshot
-ExecStart={binary_path} db backup-all --out {out_dir}
+ExecStart={exec_start}
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier={SERVICE_NAME}
+SyslogIdentifier={name}
 "#
     );
 
     let timer = format!(
         r#"[Unit]
-Description=Nubit Hosting Panel — Backup Timer ({schedule})
-Requires={SERVICE_NAME}.service
+Description=Nubit Hosting Panel — {description} ({schedule})
+Requires={name}.service
 
 [Timer]
 OnCalendar={schedule}
 Persistent=true
-RandomizedDelaySec=300
+RandomizedDelaySec={delay}
 
 [Install]
 WantedBy=timers.target
 "#
     );
 
-    fs::write(SERVICE_PATH, service)
-        .wrap_err_with(|| format!("escribiendo {SERVICE_PATH} (¿permisos de root?)"))?;
-    fs::write(TIMER_PATH, timer).wrap_err_with(|| format!("escribiendo {TIMER_PATH}"))?;
+    let service_path = job.service_path();
+    let timer_path = job.timer_path();
+    fs::write(&service_path, service)
+        .wrap_err_with(|| format!("escribiendo {service_path} (¿permisos de root?)"))?;
+    fs::write(&timer_path, timer).wrap_err_with(|| format!("escribiendo {timer_path}"))?;
 
     run_systemctl(&["daemon-reload"])?;
-    run_systemctl(&["enable", "--now", &format!("{SERVICE_NAME}.timer")])?;
+    run_systemctl(&["enable", "--now", &format!("{name}.timer")])?;
 
     Ok(())
 }
 
-pub fn uninstall() -> Result<()> {
-    let _ = run_systemctl(&["disable", "--now", &format!("{SERVICE_NAME}.timer")]);
-    for path in [SERVICE_PATH, TIMER_PATH] {
-        if Path::new(path).exists() {
-            fs::remove_file(path).wrap_err_with(|| format!("eliminando {path}"))?;
+pub fn uninstall_job(job: &Job) -> Result<()> {
+    let _ = run_systemctl(&["disable", "--now", &format!("{}.timer", job.name)]);
+    for path in [job.service_path(), job.timer_path()] {
+        if Path::new(&path).exists() {
+            fs::remove_file(&path).wrap_err_with(|| format!("eliminando {path}"))?;
         }
     }
     run_systemctl(&["daemon-reload"])?;
     Ok(())
 }
 
-pub fn status() -> Result<TimerStatus> {
-    let enabled = Path::new(TIMER_PATH).exists()
+pub fn job_status(job: &Job) -> Result<TimerStatus> {
+    let timer_path = job.timer_path();
+    let enabled = Path::new(&timer_path).exists()
         && Command::new("systemctl")
-            .args(["is-enabled", &format!("{SERVICE_NAME}.timer")])
+            .args(["is-enabled", &format!("{}.timer", job.name)])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false);
 
-    let last_run =
-        systemctl_property(&format!("{SERVICE_NAME}.service"), "ExecMainExitTimestamp").ok();
+    let service = format!("{}.service", job.name);
+    let last_run = clean_timestamp(systemctl_property(&service, "ExecMainExitTimestamp").ok());
+    // systemd reporta `Result=success` aunque el servicio nunca haya corrido.
+    let last_result = last_run
+        .as_ref()
+        .and_then(|_| clean_timestamp(systemctl_property(&service, "Result").ok()));
     let next_run =
-        systemctl_property(&format!("{SERVICE_NAME}.timer"), "NextElapseUSecRealtime").ok();
+        systemctl_property(&format!("{}.timer", job.name), "NextElapseUSecRealtime").ok();
 
     Ok(TimerStatus {
-        service_path: SERVICE_PATH.to_string(),
-        timer_path: TIMER_PATH.to_string(),
+        service_path: job.service_path(),
+        timer_path,
         enabled,
-        last_run: clean_timestamp(last_run),
+        last_run,
+        last_result,
         next_run: clean_timestamp(next_run),
     })
 }

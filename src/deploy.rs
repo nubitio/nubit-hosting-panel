@@ -612,7 +612,7 @@ fn remove_container(name: &str) -> Result<()> {
     if output.status.success() || stderr.contains("No such container") {
         Ok(())
     } else {
-        bail!("docker rm {name}: {}", stderr.trim())
+        Err(eyre!("docker rm {name}: {}", stderr.trim()))
     }
 }
 
@@ -651,7 +651,7 @@ impl DeployLock {
                 Err(err) => return Err(err.into()),
             }
         }
-        bail!("no se pudo tomar el lock {}", path.display())
+        Err(eyre!("no se pudo tomar el lock {}", path.display()))
     }
 }
 
@@ -659,6 +659,17 @@ impl Drop for DeployLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
+}
+
+/// Pid de algún deploy en curso, si lo hay (locks con un proceso vivo).
+pub fn active_deploy_pid(dir: &Path) -> Option<u32> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "lock"))
+        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
+        .filter_map(|raw| raw.trim().parse::<u32>().ok())
+        .find(|pid| process_alive(*pid))
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -1065,6 +1076,11 @@ mod tests {
         assert!(DeployLock::acquire(&dir, "app").is_err());
         drop(first);
         assert!(DeployLock::acquire(&dir, "app").is_ok());
+
+        assert_eq!(active_deploy_pid(&dir), None);
+        let _held = DeployLock::acquire(&dir, "other").unwrap();
+        assert_eq!(active_deploy_pid(&dir), Some(std::process::id()));
+        drop(_held);
 
         // Un pid que no existe deja un lock huérfano que se recupera.
         fs::write(dir.join("app.lock"), "999999999\n").unwrap();

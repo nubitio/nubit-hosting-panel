@@ -20,7 +20,7 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use color_eyre::eyre::{Result, bail};
+use color_eyre::eyre::{Result, bail, eyre};
 use rand::distr::{Alphanumeric, SampleString};
 
 use crate::{
@@ -70,7 +70,7 @@ enum Command {
         #[arg(long, default_value = "hostingctl-export.json")]
         out: PathBuf,
     },
-    /// Auto-actualizar hostingctl desde GitHub Releases
+    /// Actualizar hostingctl desde GitHub Releases
     Update {
         /// Solo verificar si hay actualización, sin instalar
         #[arg(long)]
@@ -78,7 +78,12 @@ enum Command {
         /// Reinstalar aunque ya sea la versión más reciente
         #[arg(long)]
         force: bool,
+        /// Modo del timer: solo versiones más nuevas y nunca durante un deploy
+        #[arg(long, hide = true, conflicts_with_all = ["check", "force"])]
+        unattended: bool,
     },
+    /// Actualizar hostingctl automáticamente con un timer de systemd
+    AutoUpdate(AutoUpdateCommand),
     /// Importar metadata del panel desde JSON
     Import {
         path: PathBuf,
@@ -87,6 +92,28 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Args)]
+struct AutoUpdateCommand {
+    #[command(subcommand)]
+    command: AutoUpdateSubcommand,
+}
+
+#[derive(Subcommand)]
+enum AutoUpdateSubcommand {
+    /// Instalar el timer (por defecto todos los días a las 04:00, con hasta 30 min de azar)
+    Enable {
+        #[arg(long, default_value = "*-*-* 04:00:00")]
+        schedule: String,
+        /// Binario a ejecutar; por defecto el actual
+        #[arg(long)]
+        binary: Option<String>,
+    },
+    /// Quitar el timer
+    Disable,
+    /// Estado del timer y del último intento
+    Status,
 }
 
 #[derive(Args)]
@@ -888,9 +915,58 @@ fn main() -> Result<()> {
                 exported.domain_aliases.len(),
             );
         }
-        Command::Update { check, force } => {
-            update::run(check, force)?;
+        Command::Update {
+            check,
+            force,
+            unattended,
+        } => {
+            if unattended {
+                update::run_unattended(&cfg.data_dir.join("locks"))?;
+            } else {
+                update::run(check, force)?;
+            }
         }
+        Command::AutoUpdate(cmd) => match cmd.command {
+            AutoUpdateSubcommand::Enable { schedule, binary } => {
+                let binary = match binary {
+                    Some(binary) => binary,
+                    None => std::env::current_exe()?
+                        .canonicalize()?
+                        .display()
+                        .to_string(),
+                };
+                if binary.chars().any(char::is_whitespace) {
+                    bail!("la ruta del binario no puede tener espacios: {binary}");
+                }
+                schedule::install_job(
+                    &schedule::UPDATE,
+                    &schedule,
+                    &format!("{binary} update --unattended"),
+                )?;
+                println!("✓ auto-update activado: hostingctl-update.timer ({schedule})");
+                println!("  logs:   journalctl -u hostingctl-update.service");
+                println!("  status: hostingctl auto-update status");
+            }
+            AutoUpdateSubcommand::Disable => {
+                schedule::uninstall_job(&schedule::UPDATE)?;
+                println!("✓ auto-update desactivado");
+            }
+            AutoUpdateSubcommand::Status => {
+                let s = schedule::job_status(&schedule::UPDATE)?;
+                println!("version: v{}", env!("CARGO_PKG_VERSION"));
+                println!("enabled: {}", s.enabled);
+                println!(
+                    "last:    {}{}",
+                    s.last_run.unwrap_or_else(|| "never".to_string()),
+                    s.last_result.map(|r| format!(" ({r})")).unwrap_or_default()
+                );
+                println!(
+                    "next:    {}",
+                    s.next_run.unwrap_or_else(|| "unknown".to_string())
+                );
+                println!("logs:    journalctl -u hostingctl-update.service");
+            }
+        },
         Command::Import { path, dry_run, yes } => {
             let imported = export::read(&path)?;
             if dry_run {
@@ -1719,7 +1795,7 @@ fn resolve_password(password: Option<String>, generate: bool) -> Result<String> 
     match (password, generate) {
         (Some(password), false) => Ok(password),
         (None, true) => Ok(Alphanumeric.sample_string(&mut rand::rng(), 32)),
-        _ => bail!("debes pasar --password 'secret' o --generate"),
+        _ => Err(eyre!("debes pasar --password 'secret' o --generate")),
     }
 }
 
@@ -2010,6 +2086,23 @@ mod tests {
             },
             _ => panic!("expected wp canonicalize-domain"),
         }
+    }
+
+    #[test]
+    fn cli_parses_auto_update() {
+        assert!(Cli::try_parse_from(["hostingctl", "auto-update", "enable"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "hostingctl",
+                "auto-update",
+                "enable",
+                "--schedule",
+                "*-*-* 03:30:00"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["hostingctl", "update", "--unattended"]).is_ok());
+        assert!(Cli::try_parse_from(["hostingctl", "update", "--unattended", "--force"]).is_err());
     }
 
     #[test]

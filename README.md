@@ -20,6 +20,7 @@
 - MariaDB/MySQL: crear databases, crear usuarios, grants, provision, reset password, backup y restore local.
 - `status` y `doctor` para diagnóstico del VPS.
 - Deploys blue/green sin downtime desde CI (`deploy`), con historial, rollback y claves SSH limitadas por app.
+- Auto-update con timer de systemd (`auto-update enable`), que no interrumpe deploys y vuelve a la versión anterior si la nueva no arranca.
 - CI con `cargo fmt --check`, `cargo clippy` y `cargo test`.
 - GitHub Actions release Linux-only con artefactos `.tar.gz`, checksums e `install.sh`.
 
@@ -302,3 +303,25 @@ curl -H "Authorization: Bearer ${GITHUB_TOKEN}" \
 ```
 
 El installer también usa `GITHUB_TOKEN`/`HOSTINGCTL_GITHUB_TOKEN` para descargar binario y checksum.
+
+## Actualización automática
+
+```sh
+hostingctl update --check            # ¿hay versión nueva?
+hostingctl update                    # actualizar ahora
+hostingctl auto-update enable        # timer diario a las 04:00 (+ hasta 30 min al azar)
+hostingctl auto-update enable --schedule "Sun *-*-* 03:00:00"
+hostingctl auto-update status
+hostingctl auto-update disable
+```
+
+El timer `hostingctl-update` corre `hostingctl update --unattended`, que:
+
+- solo instala una versión **más nueva** que la actual (nunca baja de versión ni toma prereleases);
+- no actualiza si hay un deploy en curso: lo reintenta en la próxima ejecución;
+- instala exactamente la versión que verificó, con el checksum de la release;
+- guarda el binario anterior como `hostingctl.prev` y lo restaura si el nuevo no arranca.
+
+La última versión se lee de la redirección de `github.com/.../releases/latest`, no de la API (sin token, la API permite solo 60 consultas por hora por IP). Al activarlo corre una vez de inmediato. Logs: `journalctl -u hostingctl-update.service`.
+
+Volver a la versión anterior a mano: `mv /usr/local/bin/hostingctl.prev /usr/local/bin/hostingctl`.
