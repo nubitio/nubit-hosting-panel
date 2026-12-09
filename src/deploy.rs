@@ -530,10 +530,22 @@ fn run_args(
         &target.volumes,
     ));
     args.extend(["--restart".into(), "unless-stopped".into()]);
-    // La web entra a la red de Caddy y a las del stack (base de datos, etc.).
-    for network in std::iter::once(&cfg.deploy_network).chain(&target.networks) {
+    // La web entra a la red de Caddy y a las del stack (base de datos, etc.);
+    // en estas últimas, con sus alias.
+    args.push("--network".into());
+    args.push(cfg.deploy_network.clone());
+    for network in &target.networks {
         args.push("--network".into());
-        args.push(network.clone());
+        if target.aliases.is_empty() {
+            args.push(network.clone());
+        } else {
+            let aliases: String = target
+                .aliases
+                .iter()
+                .map(|a| format!(",alias={a}"))
+                .collect();
+            args.push(format!("name={network}{aliases}"));
+        }
     }
     args.push(image_ref.to_string());
     args
@@ -1344,6 +1356,7 @@ mod tests {
             memory: Some("512m".into()),
             backup_db: false,
             networks: networks.iter().map(|n| n.to_string()).collect(),
+            aliases: vec![],
             created_at: Utc::now(),
         }
     }
@@ -1400,6 +1413,15 @@ mod tests {
             vec![dir.join("nubit/web.env").display().to_string()]
         );
         assert!(flag_values(&args, "--label").contains(&"io.nubit.hostingctl.role=web"));
+
+        // Alias solo en las redes del stack, no en la de Caddy.
+        let mut with_alias = target(&["web_default"]);
+        with_alias.aliases = vec!["php".into(), "app".into()];
+        let args = run_args(&cfg, &app("x:80"), &with_alias, "nubit_web_blue", "img:1");
+        assert_eq!(
+            flag_values(&args, "--network"),
+            vec!["hosting", "name=web_default,alias=php,alias=app"]
+        );
         assert_eq!(args.last().unwrap(), "img:1");
         fs::remove_dir_all(dir).unwrap();
     }

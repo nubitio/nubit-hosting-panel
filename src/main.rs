@@ -151,6 +151,9 @@ enum DeploySubcommand {
         /// Red Docker extra para todos los contenedores (p. ej. la del stack con la base); repetible
         #[arg(long = "network")]
         networks: Vec<String>,
+        /// Nombre extra de la web en esas redes (p. ej. `php`, el del servicio en el compose); repetible
+        #[arg(long = "network-alias")]
+        aliases: Vec<String>,
     },
     /// Agregar o reemplazar un rol: tarea antes del deploy o worker después (misma imagen)
     #[command(
@@ -1343,6 +1346,7 @@ fn main() -> Result<()> {
                 memory,
                 backup_db,
                 networks,
+                aliases,
             } => {
                 let app = find_app(&store, &client, &slug)?;
                 deploy::validate_image_repo(&image)?;
@@ -1360,6 +1364,12 @@ fn main() -> Result<()> {
                 for network in &networks {
                     deploy::validate_docker_name("red", network)?;
                 }
+                for alias in &aliases {
+                    deploy::validate_docker_name("alias", alias)?;
+                }
+                if !aliases.is_empty() && networks.is_empty() {
+                    bail!("--network-alias necesita al menos una --network del stack");
+                }
                 store.upsert_deploy_target(&store::DeployTarget {
                     app_id: app.id.clone(),
                     image,
@@ -1370,6 +1380,7 @@ fn main() -> Result<()> {
                     memory,
                     backup_db,
                     networks,
+                    aliases,
                     created_at: chrono::Utc::now(),
                 })?;
                 println!("deploy configurado: {}/{}", client, slug);
@@ -1501,6 +1512,9 @@ fn main() -> Result<()> {
                         );
                         if !t.networks.is_empty() {
                             println!("redes:   {}", t.networks.join(", "));
+                        }
+                        if !t.aliases.is_empty() {
+                            println!("alias:   {}", t.aliases.join(", "));
                         }
                         println!("serving: {}", app.upstream);
                         for role in store.list_deploy_roles(&app.id)? {
