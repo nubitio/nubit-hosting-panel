@@ -34,6 +34,9 @@ pub struct Config {
     /// Carpeta con los `.env` de cada app: `<dir>/<cliente>/<app>.env`.
     #[serde(default = "default_deploy_env_dir")]
     pub deploy_env_dir: PathBuf,
+    /// Imágenes de deploys exitosos que se conservan por app para rollback sin registro.
+    #[serde(default = "default_deploy_keep_images")]
+    pub deploy_keep_images: usize,
     /// authorized_keys donde hostingctl gestiona las claves de deploy.
     #[serde(default = "default_deploy_authorized_keys")]
     pub deploy_authorized_keys: PathBuf,
@@ -93,6 +96,7 @@ impl Config {
             caddy_container: default_caddy_container(),
             deploy_network: default_wp_network(),
             deploy_env_dir: default_deploy_env_dir(),
+            deploy_keep_images: default_deploy_keep_images(),
             deploy_authorized_keys: default_deploy_authorized_keys(),
         })
     }
@@ -148,6 +152,10 @@ fn default_caddy_container() -> String {
 
 fn default_deploy_env_dir() -> PathBuf {
     PathBuf::from("/opt/hosting/env")
+}
+
+fn default_deploy_keep_images() -> usize {
+    3
 }
 
 fn default_deploy_authorized_keys() -> PathBuf {

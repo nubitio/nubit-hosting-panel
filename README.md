@@ -267,6 +267,8 @@ hostingctl deploy key-list
 hostingctl deploy key-delete gha-vinka --yes
 ```
 
+Tras cada deploy exitoso se borran las imágenes que la app desplegó antes, salvo las de los últimos 3 deploys exitosos (`deploy_keep_images` en la config) y cualquiera que use un contenedor del servidor. Imágenes que no llegaron por un deploy no se tocan.
+
 El rollback usa la copia local de la imagen si el registro pide credenciales; con un digest no necesita el registro. Ojo: un rollback restaura el código, no los datos. Si la versión nueva migró la base, usa el backup de `--backup-db` o escribe migraciones compatibles con la versión anterior.
 
 ## Export/import metadata

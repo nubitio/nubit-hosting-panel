@@ -72,6 +72,13 @@ pub fn run(
         Ok(()) => {
             store.finish_deploy(&record.id, "succeeded", None)?;
             println!("✓ deploy listo: {} sirve {}", plan.next, image_ref);
+            match prune_images(store, &app.id, &target.image, cfg.deploy_keep_images) {
+                Ok(removed) if !removed.is_empty() => {
+                    println!("imágenes antiguas eliminadas: {}", removed.join(", "))
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("aviso: no se pudieron limpiar imágenes antiguas: {err:#}"),
+            }
             Ok(())
         }
         Err(err) => {
@@ -499,6 +506,76 @@ fn write_private(path: &Path, contents: &str) -> Result<()> {
     }
     options.open(path)?.write_all(contents.as_bytes())?;
     Ok(())
+}
+
+/// Borra imágenes que esta app desplegó antes (según su historial, exitosos o
+/// fallidos) y que ya no sirven para un rollback. Conserva las de los últimos
+/// `keep` deploys exitosos y cualquiera que use un contenedor del servidor (de esta
+/// u otra app, corriendo o detenido). Nunca toca imágenes que hostingctl no trajo,
+/// p. ej. una descargada a mano para un deploy futuro. Quita la referencia exacta
+/// del historial, no el id: si la imagen tiene otros tags, estos se conservan.
+fn prune_images(store: &Store, app_id: &str, image: &str, keep: usize) -> Result<Vec<String>> {
+    let history = store.list_deploys(app_id, 200)?;
+    let kept = refs_to_keep(&history, image, keep);
+    let mut keep_ids: std::collections::HashSet<String> =
+        kept.iter().filter_map(|r| image_id(r)).collect();
+    keep_ids.extend(container_image_ids()?);
+
+    let mut removed = Vec::new();
+    for reference in prune_candidates(&history, image, &kept) {
+        let Some(id) = image_id(&reference) else {
+            continue; // ya no está en el servidor
+        };
+        if !keep_ids.contains(&id) && docker_quiet(&["image", "rm", &reference]).is_ok() {
+            removed.push(reference);
+        }
+    }
+    Ok(removed)
+}
+
+/// Imágenes del historial de este repositorio que no están entre las conservadas.
+fn prune_candidates(history: &[crate::store::Deploy], image: &str, kept: &[String]) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    for deploy in history {
+        if validate_image_ref(image, &deploy.image_ref).is_ok()
+            && !kept.contains(&deploy.image_ref)
+            && !candidates.contains(&deploy.image_ref)
+        {
+            candidates.push(deploy.image_ref.clone());
+        }
+    }
+    candidates
+}
+
+fn image_id(reference: &str) -> Option<String> {
+    docker_output(&["image", "inspect", "--format", "{{.Id}}", reference]).ok()
+}
+
+/// Imágenes de los últimos `keep` deploys exitosos distintos de este repositorio.
+fn refs_to_keep(history: &[crate::store::Deploy], image: &str, keep: usize) -> Vec<String> {
+    let mut refs: Vec<String> = Vec::new();
+    for deploy in history {
+        if deploy.status == "succeeded"
+            && validate_image_ref(image, &deploy.image_ref).is_ok()
+            && !refs.contains(&deploy.image_ref)
+        {
+            refs.push(deploy.image_ref.clone());
+            if refs.len() == keep.max(1) {
+                break;
+            }
+        }
+    }
+    refs
+}
+
+fn container_image_ids() -> Result<Vec<String>> {
+    let ids = docker_output(&["ps", "-aq", "--no-trunc"])?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["inspect", "--format", "{{.Image}}"];
+    args.extend(ids.lines());
+    Ok(docker_output(&args)?.lines().map(str::to_string).collect())
 }
 
 /// Host del registro de una imagen, como lo usa la config de Docker.
@@ -1067,6 +1144,39 @@ mod tests {
         assert_eq!(rollback_candidate(&history[..2], "ghcr.io/o/web"), None);
         // Con el repositorio cambiado no se vuelve a imágenes del anterior.
         assert_eq!(rollback_candidate(&history, "ghcr.io/o/new"), None);
+    }
+
+    #[test]
+    fn prune_keeps_the_last_distinct_successful_images_of_the_repo() {
+        let deploy = |image: &str, status: &str| crate::store::Deploy {
+            id: image.into(),
+            app_id: "app-1".into(),
+            image_ref: image.into(),
+            container: "c".into(),
+            status: status.into(),
+            actor: "me".into(),
+            message: None,
+            started_at: Utc::now(),
+            finished_at: None,
+        };
+        let history = vec![
+            deploy("ghcr.io/o/web:5", "succeeded"),
+            deploy("ghcr.io/o/web:6", "failed"),
+            deploy("ghcr.io/o/web:5", "succeeded"),
+            deploy("docker.io/old/web:1", "succeeded"),
+            deploy("ghcr.io/o/web:4", "succeeded"),
+            deploy("ghcr.io/o/web:3", "succeeded"),
+            deploy("ghcr.io/o/web:2", "succeeded"),
+        ];
+        assert_eq!(
+            refs_to_keep(&history, "ghcr.io/o/web", 3),
+            vec!["ghcr.io/o/web:5", "ghcr.io/o/web:4", "ghcr.io/o/web:3"]
+        );
+        // Nunca menos de una: la que está sirviendo.
+        assert_eq!(
+            refs_to_keep(&history, "ghcr.io/o/web", 0),
+            vec!["ghcr.io/o/web:5"]
+        );
     }
 
     #[test]
