@@ -424,6 +424,22 @@ curl -H "Authorization: Bearer ${GITHUB_TOKEN}" \
 
 El installer también usa `GITHUB_TOKEN`/`HOSTINGCTL_GITHUB_TOKEN` para descargar binario y checksum.
 
+### Firma de las releases
+
+Cada archivo de la release se publica con su firma Ed25519 (`<archivo>.tar.gz.sig`). La clave pública está en
+`release-signing.pub.pem`, compilada en el binario y copiada en `install.sh`; un test falla si las dos no coinciden.
+
+- El workflow firma con el secreto `HOSTINGCTL_RELEASE_SIGNING_KEY` y no publica si la firma no verifica contra
+  `release-signing.pub.pem` (así un secreto cambiado por error no publica algo que nadie puede instalar).
+- `hostingctl update` descarga el archivo y su firma, los verifica con la clave compilada y recién entonces lo
+  desempaca; ya no ejecuta un script descargado. Una release sin firma o firmada por otra clave no se instala.
+- `install.sh` verifica con `openssl` 3.0 o superior. Sin firma, sin `openssl` o con una firma que no corresponde, se
+  detiene; `HOSTINGCTL_ALLOW_UNSIGNED=1` instala igual, solo si confías en esa descarga.
+- La clave privada no está en el repositorio. Si se pierde, los servidores ya no pueden actualizarse solos: hay que
+  generar otra, publicar un binario que la acepte e instalarlo a mano en cada servidor.
+- **Rotar la clave:** agrega la nueva clave pública a `RELEASE_KEYS_PEM` (`src/update.rs`) junto a la actual, publica
+  una release, espera a que los servidores la tomen y solo entonces cambia el secreto.
+
 ## Actualización automática
 
 ```sh
@@ -439,7 +455,7 @@ El timer `hostingctl-update` corre `hostingctl update --unattended`, que:
 
 - solo instala una versión **más nueva** que la actual (nunca baja de versión ni toma prereleases);
 - no actualiza si hay un deploy en curso: lo reintenta en la próxima ejecución;
-- instala exactamente la versión que verificó, con el checksum de la release;
+- instala exactamente la versión que verificó, solo si su firma corresponde a la clave de las releases;
 - guarda el binario anterior como `hostingctl.prev` y lo restaura si el nuevo no arranca.
 
 La última versión se lee de la redirección de `github.com/.../releases/latest`, no de la API (sin token, la API permite solo 60 consultas por hora por IP). Al activarlo corre una vez de inmediato. Logs: `journalctl -u hostingctl-update.service`.

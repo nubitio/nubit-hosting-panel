@@ -70,6 +70,37 @@ echo "Verifying checksum…"
 curl_auth -fsSL "${URL}.sha256" -o "${TMPDIR}/${ARCHIVE}.sha256"
 (cd "${TMPDIR}" && sha256sum -c "${ARCHIVE}.sha256")
 
+# The release workflow signs every archive with this key (release-signing.pub.pem).
+# The checksum above only catches a broken download; the signature proves the
+# archive was built by that workflow.
+RELEASE_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEACUulOAaMWffvX/rKU9IY6/fnfDAzWShrIsPyq50i7so=
+-----END PUBLIC KEY-----'
+
+echo "Verifying signature…"
+printf '%s\n' "${RELEASE_PUBLIC_KEY}" > "${TMPDIR}/release.pub.pem"
+if ! curl_auth -fsSL "${URL}.sig" -o "${TMPDIR}/${ARCHIVE}.sig"; then
+  SIGNATURE_PROBLEM="the release has no signature (${ARCHIVE}.sig)"
+elif ! command -v openssl >/dev/null 2>&1; then
+  SIGNATURE_PROBLEM="openssl is not installed"
+elif openssl pkeyutl -verify -pubin -inkey "${TMPDIR}/release.pub.pem" -rawin \
+    -in "${TMPDIR}/${ARCHIVE}" -sigfile "${TMPDIR}/${ARCHIVE}.sig" >/dev/null 2>&1; then
+  SIGNATURE_PROBLEM=""
+else
+  SIGNATURE_PROBLEM="the signature does not match (or openssl is older than 3.0)"
+fi
+if [ -n "${SIGNATURE_PROBLEM}" ]; then
+  if [ "${HOSTINGCTL_ALLOW_UNSIGNED:-}" = "1" ]; then
+    echo "warning: ${SIGNATURE_PROBLEM}; installing anyway (HOSTINGCTL_ALLOW_UNSIGNED=1)" >&2
+  else
+    echo "error: ${SIGNATURE_PROBLEM}; refusing to install." >&2
+    echo "       Set HOSTINGCTL_ALLOW_UNSIGNED=1 only if you trust this download." >&2
+    exit 1
+  fi
+else
+  echo "✓ signature verified"
+fi
+
 echo "Installing to ${BIN_DIR}…"
 tar -xzf "${TMPDIR}/${ARCHIVE}" -C "${TMPDIR}"
 SRC_BIN="${TMPDIR}/hostingctl-${VERSION}-${TARGET}/${BINARY}"
