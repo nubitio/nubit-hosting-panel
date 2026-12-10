@@ -22,6 +22,7 @@
 - WordPress (`wp provision`) con límites: el contenedor tiene `mem_limit: 768m` y Apache prefork como máximo 20 procesos (`apache-mpm.conf` en la carpeta del sitio). Sin ellos, un escáner de vulnerabilidades levanta 150 procesos por sitio y deja al servidor sin memoria. Caddy corta antes de PHP las rutas que buscan esos escáneres (`/.env*`, `/env.*`, `/wp-config*`, respaldos `.bak`, `.bkp`, `.old`, `.orig`, `.swp`, `~`, dumps y comprimidos).
 - `status` y `doctor` para diagnóstico del VPS.
 - Deploys blue/green sin downtime desde CI (`deploy`), con historial, rollback y claves SSH limitadas por app.
+- Agente de nubit-control (`agent`): recibe y aplica comandos de hosting con el contrato de nubit-agent.
 - Auto-update con timer de systemd (`auto-update enable`), que no interrumpe deploys y vuelve a la versión anterior si la nueva no arranca.
 - CI con `cargo fmt --check`, `cargo clippy` y `cargo test`.
 - GitHub Actions release Linux-only con artefactos `.tar.gz`, checksums e `install.sh`.
@@ -302,6 +303,73 @@ Tras cada deploy exitoso se borran las imágenes que la app desplegó antes, sal
 
 El rollback usa la copia local de la imagen si el registro pide credenciales; con un digest no necesita el registro. Ojo: un rollback restaura el código, no los datos. Si la versión nueva migró la base, usa el backup de `--backup-db` o escribe migraciones compatibles con la versión anterior.
 
+## Agente de nubit-control
+
+`hostingctl agent` reemplaza a `nubit-agent` (Go): recibe de nubit-control los comandos de hosting de este servidor y los
+aplica. Usa el mismo contrato, así que Control no cambia:
+
+- `GET /api/agent/jobs?wait=20` con `X-Agent-Token`: Control espera hasta 20 s y entrega los comandos concedidos.
+- `POST /api/agent/jobs/{id}/result` con `X-Agent-Lease-Token` y `{"status": "succeeded"|"failed", "output"?, "error"?}`.
+- `POST /api/agent/inventory` al arrancar y cada cinco minutos: sistema, memoria, disco, IPs, versión de Docker y
+  `capabilities`, la lista de comandos que este agente sabe aplicar.
+
+No es una shell remota: solo ejecuta el catálogo cerrado de `src/agent/command.rs`. Cualquier otro tipo, u otra versión de
+comando, se reporta como `failed` sin tocar el servidor. El correo no pasa por el agente: va al Stalwart central de Control.
+
+El catálogo depende del perfil (`NUBIT_AGENT_PROFILE` o `agent install --profile`):
+
+| Perfil | Para qué | Comandos |
+| --- | --- | --- |
+| `containers` (por defecto) | Hosting propio, un contenedor por sitio | `system.ping`; sitios, bases, TLS, SFTP, WordPress y respaldos llegan por fases |
+| `ispconfig` | Junto a una instalación de ISPConfig | `system.ping`, `site.logs.read`, `site.usage` |
+
+### Perfil `ispconfig`
+
+ISPConfig sigue siendo el dueño de la configuración del servidor: su cron regenera vhosts, pools, usuarios y bases desde
+`dbispconfig`, así que el agente **nunca** escribe ahí; lo que crea o cambia recursos sigue yendo por la API remota de
+ISPConfig desde Control. El agente cubre lo que esa API no da:
+
+- Lee `/usr/local/ispconfig/server/lib/config.inc.php` (otra ruta con `NUBIT_ISPCONFIG_CONFIG`) para conectarse a
+  `dbispconfig` con el usuario del propio ISPConfig y conocer su `server_id`. Al arrancar prueba la conexión.
+- Cada comando trae el dominio del sitio en `siteId` (el mismo payload que el agente de contenedores). El agente lo busca en
+  `web_domain` (vhost de **su** `server_id`, solo lectura) y valida que la carpeta esté bajo `/var/www` y el usuario sea
+  `webN`; un sitio de otro servidor o un dato raro es un error, nunca una suposición.
+- `site.usage` devuelve `{bytes, files}` de la carpeta del sitio sin seguir enlaces (ISPConfig no informa lo usado).
+- `site.logs.read` (`source` `php` → `error.log`, `web` → `access.log`, hasta 200 líneas) lee `<sitio>/log/`, que ISPConfig
+  enlaza a `/var/log/ispconfig/httpd/<dominio>/`. Solo se lee si el destino real está en una de esas dos carpetas y es un
+  archivo regular: un enlace que el cliente apunte a otro sitio o a `/etc` se rechaza.
+- Las lecturas no se reutilizan ni se guardan en el diario una vez reportadas.
+- El inventario agrega `profile` e `ispconfig: {serverId, version}`, sin credenciales.
+
+```sh
+hostingctl agent install --profile ispconfig --control-url https://hosting.nubit.pe
+```
+
+En Control, la instalación de ISPConfig se vincula con el servidor de este agente (Admin → Hosting → Instalaciones); el
+portal le manda los comandos que el agente anuncia.
+
+Cada resultado se guarda en la SQLite de hostingctl (`agent_commands`) antes de reportarse. Si Control no responde, se
+reintenta en la siguiente vuelta sin volver a ejecutar el comando; si Control reenvía un trabajo con la misma clave de
+idempotencia, se devuelve el éxito ya registrado. Los resultados con secretos (contraseñas que se entregan una vez) no se
+reutilizan y su salida se borra en cuanto Control la recibe. Lo reportado se borra a los 30 días.
+
+Mientras ejecuta un comando el agente toma el lock `agent` en la carpeta de locks, así el auto-update no instala en ese
+momento. Cuando el binario cambia, el agente sale entre dos vueltas y systemd lo arranca con la versión nueva.
+
+Instalar (como root). En Control, registrar el servidor y emitir su token con `POST /api/servers/{id}/rotate-token`;
+el token se pega por stdin, no queda en el historial:
+
+```sh
+hostingctl agent install --control-url https://hosting.nubit.pe
+hostingctl agent status
+journalctl -u hostingctl-agent -f
+```
+
+Esto escribe `/etc/hostingctl/agent.env` (0600) con `NUBIT_CONTROL_URL`, `NUBIT_AGENT_TOKEN` y `NUBIT_AGENT_PROFILE`, y el servicio
+`hostingctl-agent` (`Restart=always`). Variables opcionales en ese archivo: `NUBIT_AGENT_POLL_INTERVAL` (`15s` por
+defecto, pausa tras un error) y `NUBIT_CONTROL_ALLOW_HTTP=1` (solo pruebas; sin ella se exige HTTPS salvo en loopback).
+`hostingctl agent uninstall` detiene y quita el servicio y conserva el archivo del token.
+
 ## Export/import metadata
 
 Exporta clientes, apps, DB servers metadata y grants. No exporta passwords.
@@ -356,6 +424,22 @@ curl -H "Authorization: Bearer ${GITHUB_TOKEN}" \
 
 El installer también usa `GITHUB_TOKEN`/`HOSTINGCTL_GITHUB_TOKEN` para descargar binario y checksum.
 
+### Firma de las releases
+
+Cada archivo de la release se publica con su firma Ed25519 (`<archivo>.tar.gz.sig`). La clave pública está en
+`release-signing.pub.pem`, compilada en el binario y copiada en `install.sh`; un test falla si las dos no coinciden.
+
+- El workflow firma con el secreto `HOSTINGCTL_RELEASE_SIGNING_KEY` y no publica si la firma no verifica contra
+  `release-signing.pub.pem` (así un secreto cambiado por error no publica algo que nadie puede instalar).
+- `hostingctl update` descarga el archivo y su firma, los verifica con la clave compilada y recién entonces lo
+  desempaca; ya no ejecuta un script descargado. Una release sin firma o firmada por otra clave no se instala.
+- `install.sh` verifica con `openssl` 3.0 o superior. Sin firma, sin `openssl` o con una firma que no corresponde, se
+  detiene; `HOSTINGCTL_ALLOW_UNSIGNED=1` instala igual, solo si confías en esa descarga.
+- La clave privada no está en el repositorio. Si se pierde, los servidores ya no pueden actualizarse solos: hay que
+  generar otra, publicar un binario que la acepte e instalarlo a mano en cada servidor.
+- **Rotar la clave:** agrega la nueva clave pública a `RELEASE_KEYS_PEM` (`src/update.rs`) junto a la actual, publica
+  una release, espera a que los servidores la tomen y solo entonces cambia el secreto.
+
 ## Actualización automática
 
 ```sh
@@ -371,7 +455,7 @@ El timer `hostingctl-update` corre `hostingctl update --unattended`, que:
 
 - solo instala una versión **más nueva** que la actual (nunca baja de versión ni toma prereleases);
 - no actualiza si hay un deploy en curso: lo reintenta en la próxima ejecución;
-- instala exactamente la versión que verificó, con el checksum de la release;
+- instala exactamente la versión que verificó, solo si su firma corresponde a la clave de las releases;
 - guarda el binario anterior como `hostingctl.prev` y lo restaura si el nuevo no arranca.
 
 La última versión se lee de la redirección de `github.com/.../releases/latest`, no de la API (sin token, la API permite solo 60 consultas por hora por IP). Al activarlo corre una vez de inmediato. Logs: `journalctl -u hostingctl-update.service`.

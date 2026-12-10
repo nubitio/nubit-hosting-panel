@@ -92,6 +92,27 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Sign archives
+        env:
+          SIGNING_KEY: ${{ secrets.HOSTINGCTL_RELEASE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY}" ]; then
+            echo "::error::secret HOSTINGCTL_RELEASE_SIGNING_KEY is missing; releases are not published unsigned"
+            exit 1
+          fi
+          KEY="${RUNNER_TEMP}/release-signing.pem"
+          trap 'rm -f "${KEY}"' EXIT
+          (umask 077; printf '%s\n' "${SIGNING_KEY}" > "${KEY}")
+          for archive in dist/*.tar.gz; do
+            openssl pkeyutl -sign -inkey "${KEY}" -rawin -in "${archive}" -out "${archive}.sig"
+            # The binaries and install.sh trust release-signing.pub.pem: a secret
+            # that does not match it would publish updates nobody can install.
+            openssl pkeyutl -verify -pubin -inkey release-signing.pub.pem -rawin \
+              -in "${archive}" -sigfile "${archive}.sig"
+          done
+
       - name: Generate release notes
         shell: bash
         run: |
@@ -115,5 +136,6 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.sha256
+            dist/*.sig
             install.sh
           prerelease: ${{ contains(github.ref_name, '-') }}

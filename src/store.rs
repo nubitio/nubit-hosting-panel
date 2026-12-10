@@ -335,6 +335,24 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE deploy_roles ADD COLUMN image_suffix TEXT;
     "#,
+    // v10 — diario del agente: resultado de cada comando de nubit-control,
+    // pendiente de reportar hasta que Control lo acepte
+    r#"
+    CREATE TABLE IF NOT EXISTS agent_commands (
+        command_id TEXT PRIMARY KEY,
+        idempotency_key TEXT NOT NULL,
+        command_type TEXT NOT NULL,
+        lease_token TEXT NOT NULL,
+        status TEXT NOT NULL,
+        output TEXT,
+        error TEXT,
+        finished_at TEXT NOT NULL,
+        reported_at TEXT,
+        report_note TEXT
+    );
+    CREATE INDEX IF NOT EXISTS agent_commands_idempotency ON agent_commands(idempotency_key, status);
+    CREATE INDEX IF NOT EXISTS agent_commands_pending ON agent_commands(reported_at, finished_at);
+    "#,
 ];
 
 impl Store {
@@ -343,9 +361,16 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        // El agente y la CLI comparten la base: esperar el lock en vez de fallar.
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// Conexión para módulos con tablas propias (el diario del agente).
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     fn migrate(&self) -> Result<()> {
