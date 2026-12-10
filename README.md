@@ -22,6 +22,7 @@
 - WordPress (`wp provision`) con límites: el contenedor tiene `mem_limit: 768m` y Apache prefork como máximo 20 procesos (`apache-mpm.conf` en la carpeta del sitio). Sin ellos, un escáner de vulnerabilidades levanta 150 procesos por sitio y deja al servidor sin memoria. Caddy corta antes de PHP las rutas que buscan esos escáneres (`/.env*`, `/env.*`, `/wp-config*`, respaldos `.bak`, `.bkp`, `.old`, `.orig`, `.swp`, `~`, dumps y comprimidos).
 - `status` y `doctor` para diagnóstico del VPS.
 - Deploys blue/green sin downtime desde CI (`deploy`), con historial, rollback y claves SSH limitadas por app.
+- Agente de nubit-control (`agent`): recibe y aplica comandos de hosting con el contrato de nubit-agent.
 - Auto-update con timer de systemd (`auto-update enable`), que no interrumpe deploys y vuelve a la versión anterior si la nueva no arranca.
 - CI con `cargo fmt --check`, `cargo clippy` y `cargo test`.
 - GitHub Actions release Linux-only con artefactos `.tar.gz`, checksums e `install.sh`.
@@ -301,6 +302,43 @@ hostingctl deploy key-delete gha-vinka --yes
 Tras cada deploy exitoso se borran las imágenes que la app desplegó antes, salvo las de los últimos 3 deploys exitosos (`deploy_keep_images` en la config) y cualquiera que use un contenedor del servidor. Imágenes que no llegaron por un deploy no se tocan.
 
 El rollback usa la copia local de la imagen si el registro pide credenciales; con un digest no necesita el registro. Ojo: un rollback restaura el código, no los datos. Si la versión nueva migró la base, usa el backup de `--backup-db` o escribe migraciones compatibles con la versión anterior.
+
+## Agente de nubit-control
+
+`hostingctl agent` reemplaza a `nubit-agent` (Go): recibe de nubit-control los comandos de hosting de este servidor y los
+aplica. Usa el mismo contrato, así que Control no cambia:
+
+- `GET /api/agent/jobs?wait=20` con `X-Agent-Token`: Control espera hasta 20 s y entrega los comandos concedidos.
+- `POST /api/agent/jobs/{id}/result` con `X-Agent-Lease-Token` y `{"status": "succeeded"|"failed", "output"?, "error"?}`.
+- `POST /api/agent/inventory` al arrancar y cada cinco minutos: sistema, memoria, disco, IPs, versión de Docker y
+  `capabilities`, la lista de comandos que este agente sabe aplicar.
+
+No es una shell remota: solo ejecuta el catálogo cerrado de `src/agent/command.rs`. Cualquier otro tipo, u otra versión de
+comando, se reporta como `failed` sin tocar el servidor. Hoy el catálogo es `system.ping`; los comandos de sitios, bases de
+datos, certificados, SFTP, WordPress y respaldos llegan por fases, con un contenedor por sitio. El correo no pasa por el
+agente: va al Stalwart central de Control.
+
+Cada resultado se guarda en la SQLite de hostingctl (`agent_commands`) antes de reportarse. Si Control no responde, se
+reintenta en la siguiente vuelta sin volver a ejecutar el comando; si Control reenvía un trabajo con la misma clave de
+idempotencia, se devuelve el éxito ya registrado. Los resultados con secretos (contraseñas que se entregan una vez) no se
+reutilizan y su salida se borra en cuanto Control la recibe. Lo reportado se borra a los 30 días.
+
+Mientras ejecuta un comando el agente toma el lock `agent` en la carpeta de locks, así el auto-update no instala en ese
+momento. Cuando el binario cambia, el agente sale entre dos vueltas y systemd lo arranca con la versión nueva.
+
+Instalar (como root). En Control, registrar el servidor y emitir su token con `POST /api/servers/{id}/rotate-token`;
+el token se pega por stdin, no queda en el historial:
+
+```sh
+hostingctl agent install --control-url https://hosting.nubit.pe
+hostingctl agent status
+journalctl -u hostingctl-agent -f
+```
+
+Esto escribe `/etc/hostingctl/agent.env` (0600) con `NUBIT_CONTROL_URL` y `NUBIT_AGENT_TOKEN`, y el servicio
+`hostingctl-agent` (`Restart=always`). Variables opcionales en ese archivo: `NUBIT_AGENT_POLL_INTERVAL` (`15s` por
+defecto, pausa tras un error) y `NUBIT_CONTROL_ALLOW_HTTP=1` (solo pruebas; sin ella se exige HTTPS salvo en loopback).
+`hostingctl agent uninstall` detiene y quita el servicio y conserva el archivo del token.
 
 ## Export/import metadata
 

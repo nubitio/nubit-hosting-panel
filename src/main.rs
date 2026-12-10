@@ -1,3 +1,4 @@
+mod agent;
 mod backup;
 mod caddy;
 mod config;
@@ -84,6 +85,8 @@ enum Command {
     },
     /// Actualizar hostingctl automáticamente con un timer de systemd
     AutoUpdate(AutoUpdateCommand),
+    /// Agente de nubit-control: recibe y aplica comandos de hosting
+    Agent(AgentCli),
     /// Importar metadata del panel desde JSON
     Import {
         path: PathBuf,
@@ -91,6 +94,34 @@ enum Command {
         dry_run: bool,
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Args)]
+struct AgentCli {
+    #[command(subcommand)]
+    command: AgentSubcommand,
+}
+
+#[derive(Subcommand)]
+enum AgentSubcommand {
+    /// Correr el agente en primer plano (lo que ejecuta el servicio de systemd)
+    Run,
+    /// Instalar el servicio hostingctl-agent; el token se lee de stdin
+    Install {
+        /// URL de nubit-control, p. ej. https://hosting.nubit.pe
+        #[arg(long)]
+        control_url: String,
+        /// Binario a ejecutar; por defecto el actual
+        #[arg(long)]
+        binary: Option<String>,
+    },
+    /// Detener y quitar el servicio (el archivo con el token se conserva)
+    Uninstall,
+    /// Estado del servicio y últimos comandos recibidos
+    Status {
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
     },
 }
 
@@ -976,6 +1007,63 @@ fn main() -> Result<()> {
                 update::run(check, force)?;
             }
         }
+        Command::Agent(cmd) => match cmd.command {
+            AgentSubcommand::Run => agent::run(&cfg, &store)?,
+            AgentSubcommand::Install {
+                control_url,
+                binary,
+            } => {
+                let binary = match binary {
+                    Some(binary) => binary,
+                    None => std::env::current_exe()?
+                        .canonicalize()?
+                        .display()
+                        .to_string(),
+                };
+                eprintln!(
+                    "Pega el token del servidor (POST /api/servers/{{id}}/rotate-token) y Enter:"
+                );
+                let mut token = String::new();
+                std::io::stdin().read_line(&mut token)?;
+                agent::install(&binary, &control_url, &token)?;
+                println!("✓ agente instalado: {}.service", agent::UNIT_NAME);
+                println!("  config: {}", agent::ENV_FILE);
+                println!("  logs:   journalctl -u {}", agent::UNIT_NAME);
+            }
+            AgentSubcommand::Uninstall => {
+                agent::uninstall()?;
+                println!(
+                    "✓ agente detenido y quitado ({} se conserva)",
+                    agent::ENV_FILE
+                );
+            }
+            AgentSubcommand::Status { limit } => {
+                println!("servicio:    {}", agent::service_state());
+                println!("versión:     v{}", env!("CARGO_PKG_VERSION"));
+                println!("capacidades: {}", agent::command::CAPABILITIES.join(", "));
+                println!("pendientes:  {}", agent::journal::pending_count(&store)?);
+                let recent = agent::journal::recent(&store, limit)?;
+                if !recent.is_empty() {
+                    println!();
+                }
+                for entry in recent {
+                    let reported = match (&entry.reported_at, &entry.report_note) {
+                        (_, Some(note)) => note.clone(),
+                        (Some(_), None) => "reportado".to_string(),
+                        (None, _) => "pendiente".to_string(),
+                    };
+                    println!(
+                        "{}  #{:<8} {:<28} {:<10} {}{}",
+                        entry.finished_at,
+                        entry.command_id,
+                        entry.command_type,
+                        entry.status,
+                        reported,
+                        entry.error.map(|e| format!(" — {e}")).unwrap_or_default()
+                    );
+                }
+            }
+        },
         Command::AutoUpdate(cmd) => match cmd.command {
             AutoUpdateSubcommand::Enable { schedule, binary } => {
                 let binary = match binary {

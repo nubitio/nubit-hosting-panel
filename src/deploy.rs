@@ -1113,10 +1113,10 @@ fn remove_container(name: &str) -> Result<()> {
 // Lock por app
 // ---------------------------------------------------------------------------
 
-struct DeployLock(PathBuf);
+pub(crate) struct DeployLock(PathBuf);
 
 impl DeployLock {
-    fn acquire(dir: &Path, app_id: &str) -> Result<Self> {
+    pub(crate) fn acquire(dir: &Path, app_id: &str) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let path = dir.join(format!("{app_id}.lock"));
         for _ in 0..2 {
