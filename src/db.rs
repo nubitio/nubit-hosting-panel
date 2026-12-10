@@ -233,7 +233,7 @@ fn mariadb_grant_all(
     let mut conn = pool.get_conn()?;
     conn.query_drop(format!(
         "GRANT ALL PRIVILEGES ON `{}`.* TO '{}'@'{}'",
-        db_name,
+        grant_db_pattern(db_name),
         sql_string(username),
         sql_string(host)
     ))?;
@@ -275,6 +275,13 @@ fn ensure_host(value: &str) -> Result<()> {
     Ok(())
 }
 
+/// En GRANT, `_` y `%` del nombre de la base son comodines: `tt_app_prod` cubriría también
+/// `ttXappXprod`, y un usuario sin privilegios globales no puede otorgar sobre ese patrón.
+/// Escaparlos otorga sobre la base exacta.
+fn grant_db_pattern(db_name: &str) -> String {
+    db_name.replace('_', "\\_").replace('%', "\\%")
+}
+
 fn sql_string(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "''")
 }
@@ -288,6 +295,12 @@ mod tests {
         let (db, user) = convention_names("portero-seguro", "web", "prod").unwrap();
         assert_eq!(db, "portero_seguro_web_prod");
         assert_eq!(user, "portero_seguro_web_user");
+    }
+
+    #[test]
+    fn grant_db_pattern_escapes_wildcards() {
+        assert_eq!(grant_db_pattern("tt_app_prod"), r"tt\_app\_prod");
+        assert_eq!(grant_db_pattern("plain"), "plain");
     }
 
     #[test]
