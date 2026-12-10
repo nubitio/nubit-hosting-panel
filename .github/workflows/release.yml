@@ -11,6 +11,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  MIN_GLIBC: "2.31"
 
 jobs:
   build:
@@ -22,7 +23,6 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
           - target: aarch64-unknown-linux-gnu
-            use_cross: true
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -37,9 +37,12 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Install cross (Linux ARM64 only)
-        if: matrix.use_cross == true
-        run: cargo install cross --git https://github.com/cross-rs/cross
+      # Built against glibc 2.31 (Debian 11, Ubuntu 20.04) instead of the runner's, so the
+      # binary also runs on the older distributions ISPConfig servers use.
+      - name: Install zig and cargo-zigbuild
+        run: |
+          python3 -m pip install --user ziglang==0.17.1
+          cargo install --locked cargo-zigbuild@0.24.1
 
       - name: Set version from tag
         run: |
@@ -47,13 +50,19 @@ jobs:
           sed -i "s/^version = .*/version = \"$VERSION\"/" Cargo.toml
           echo "Building version $VERSION"
 
-      - name: Build (native)
-        if: matrix.use_cross != true
-        run: cargo build --release --target ${{ matrix.target }}
+      - name: Build
+        run: cargo zigbuild --release --target ${{ matrix.target }}.${{ env.MIN_GLIBC }}
 
-      - name: Build (cross)
-        if: matrix.use_cross == true
-        run: cross build --release --target ${{ matrix.target }}
+      - name: Check the glibc floor
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/hostingctl"
+          NEEDED="$(strings "$BIN" | grep -oE 'GLIBC_2\.[0-9]+' | sort -t. -k2 -n -u | tail -1)"
+          echo "${BIN} needs ${NEEDED:-no versioned glibc}"
+          if [ -n "${NEEDED}" ] && [ "${NEEDED#GLIBC_2.}" -gt "${MIN_GLIBC#2.}" ]; then
+            echo "::error::${BIN} needs ${NEEDED}, newer than glibc ${MIN_GLIBC}"
+            exit 1
+          fi
 
       - name: Package
         shell: bash
