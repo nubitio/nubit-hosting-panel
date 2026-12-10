@@ -10,7 +10,7 @@ use color_eyre::eyre::Result;
 use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
-use super::command::{AgentCommand, Outcome, SECRET_OUTPUT, Status, replayable};
+use super::command::{AgentCommand, NOT_KEPT, Outcome, Status, replayable};
 use crate::store::Store;
 
 /// Un resultado que Control aún no aceptó.
@@ -126,7 +126,7 @@ pub fn mark_reported(store: &Store, command_id: &str, note: Option<&str>) -> Res
         "UPDATE agent_commands SET reported_at = ?2, report_note = ?3 WHERE command_id = ?1",
         params![command_id, Utc::now().to_rfc3339(), note],
     )?;
-    let placeholders = SECRET_OUTPUT
+    let placeholders = NOT_KEPT
         .iter()
         .map(|kind| format!("'{kind}'"))
         .collect::<Vec<_>>()

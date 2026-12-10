@@ -8,9 +8,9 @@ use std::{collections::BTreeMap, fs, process::Command};
 use serde_json::{Value, json};
 use sysinfo::{Disks, System};
 
-use super::command::CAPABILITIES;
+use super::{command::Profile, ispconfig::IspConfigConf};
 
-pub fn collect() -> Value {
+pub fn collect(profile: Profile, ispconfig: Option<&IspConfigConf>) -> Value {
     let mut system = System::new();
     system.refresh_memory();
     let (disk_total, disk_free) = root_disk();
@@ -28,9 +28,15 @@ pub fn collect() -> Value {
         "diskFreeBytes": disk_free,
         "ipAddresses": ip_addresses(),
         "packages": packages(),
-        "capabilities": CAPABILITIES,
-        // Los sitios corren en contenedores: no hay PHP-FPM del sistema.
+        "profile": profile.as_str(),
+        "capabilities": profile.capabilities(),
+        // Las versiones de PHP las gestionan los contenedores o ISPConfig.
         "phpRuntimes": [],
+        // Sin credenciales: solo qué instalación de ISPConfig es.
+        "ispconfig": ispconfig.map(|conf| json!({
+            "serverId": conf.server_id,
+            "version": conf.version,
+        })),
     })
 }
 
@@ -122,8 +128,32 @@ mod tests {
 
     #[test]
     fn advertises_the_implemented_capabilities() {
-        let inventory = collect();
+        let inventory = collect(Profile::Containers, None);
         assert_eq!(inventory["agent"]["name"], "hostingctl");
-        assert_eq!(inventory["capabilities"], json!(CAPABILITIES));
+        assert_eq!(inventory["profile"], "containers");
+        assert_eq!(
+            inventory["capabilities"],
+            json!(Profile::Containers.capabilities())
+        );
+        assert_eq!(inventory["ispconfig"], Value::Null);
+    }
+
+    #[test]
+    fn the_ispconfig_profile_reports_its_server_without_secrets() {
+        let conf = IspConfigConf {
+            db_host: "localhost".into(),
+            db_port: 3306,
+            db_database: "dbispconfig".into(),
+            db_user: "ispconfig".into(),
+            db_password: "do-not-leak".into(),
+            server_id: 3,
+            version: Some("3.3.2".into()),
+        };
+        let inventory = collect(Profile::IspConfig, Some(&conf));
+        assert_eq!(
+            inventory["ispconfig"],
+            json!({"serverId": 3, "version": "3.3.2"})
+        );
+        assert!(!inventory.to_string().contains("do-not-leak"));
     }
 }

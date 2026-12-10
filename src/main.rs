@@ -115,6 +115,9 @@ enum AgentSubcommand {
         /// Binario a ejecutar; por defecto el actual
         #[arg(long)]
         binary: Option<String>,
+        /// Cómo aloja sitios este servidor: containers o ispconfig
+        #[arg(long, default_value = "containers")]
+        profile: String,
     },
     /// Detener y quitar el servicio (el archivo con el token se conserva)
     Uninstall,
@@ -1012,7 +1015,9 @@ fn main() -> Result<()> {
             AgentSubcommand::Install {
                 control_url,
                 binary,
+                profile,
             } => {
+                let profile = agent::command::Profile::parse(&profile)?;
                 let binary = match binary {
                     Some(binary) => binary,
                     None => std::env::current_exe()?
@@ -1025,7 +1030,7 @@ fn main() -> Result<()> {
                 );
                 let mut token = String::new();
                 std::io::stdin().read_line(&mut token)?;
-                agent::install(&binary, &control_url, &token)?;
+                agent::install(&binary, &control_url, &token, profile)?;
                 println!("✓ agente instalado: {}.service", agent::UNIT_NAME);
                 println!("  config: {}", agent::ENV_FILE);
                 println!("  logs:   journalctl -u {}", agent::UNIT_NAME);
@@ -1040,7 +1045,20 @@ fn main() -> Result<()> {
             AgentSubcommand::Status { limit } => {
                 println!("servicio:    {}", agent::service_state());
                 println!("versión:     v{}", env!("CARGO_PKG_VERSION"));
-                println!("capacidades: {}", agent::command::CAPABILITIES.join(", "));
+                let profile = agent::command::Profile::parse(
+                    &std::env::var("NUBIT_AGENT_PROFILE").unwrap_or_else(|_| {
+                        std::fs::read_to_string(agent::ENV_FILE)
+                            .ok()
+                            .and_then(|raw| {
+                                raw.lines()
+                                    .find_map(|l| l.strip_prefix("NUBIT_AGENT_PROFILE="))
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_default()
+                    }),
+                )?;
+                println!("perfil:      {}", profile.as_str());
+                println!("capacidades: {}", profile.capabilities().join(", "));
                 println!("pendientes:  {}", agent::journal::pending_count(&store)?);
                 let recent = agent::journal::recent(&store, limit)?;
                 if !recent.is_empty() {

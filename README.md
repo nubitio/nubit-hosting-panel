@@ -314,9 +314,39 @@ aplica. Usa el mismo contrato, así que Control no cambia:
   `capabilities`, la lista de comandos que este agente sabe aplicar.
 
 No es una shell remota: solo ejecuta el catálogo cerrado de `src/agent/command.rs`. Cualquier otro tipo, u otra versión de
-comando, se reporta como `failed` sin tocar el servidor. Hoy el catálogo es `system.ping`; los comandos de sitios, bases de
-datos, certificados, SFTP, WordPress y respaldos llegan por fases, con un contenedor por sitio. El correo no pasa por el
-agente: va al Stalwart central de Control.
+comando, se reporta como `failed` sin tocar el servidor. El correo no pasa por el agente: va al Stalwart central de Control.
+
+El catálogo depende del perfil (`NUBIT_AGENT_PROFILE` o `agent install --profile`):
+
+| Perfil | Para qué | Comandos |
+| --- | --- | --- |
+| `containers` (por defecto) | Hosting propio, un contenedor por sitio | `system.ping`; sitios, bases, TLS, SFTP, WordPress y respaldos llegan por fases |
+| `ispconfig` | Junto a una instalación de ISPConfig | `system.ping`, `site.logs.read`, `site.usage` |
+
+### Perfil `ispconfig`
+
+ISPConfig sigue siendo el dueño de la configuración del servidor: su cron regenera vhosts, pools, usuarios y bases desde
+`dbispconfig`, así que el agente **nunca** escribe ahí; lo que crea o cambia recursos sigue yendo por la API remota de
+ISPConfig desde Control. El agente cubre lo que esa API no da:
+
+- Lee `/usr/local/ispconfig/server/lib/config.inc.php` (otra ruta con `NUBIT_ISPCONFIG_CONFIG`) para conectarse a
+  `dbispconfig` con el usuario del propio ISPConfig y conocer su `server_id`. Al arrancar prueba la conexión.
+- Cada comando trae el dominio del sitio en `siteId` (el mismo payload que el agente de contenedores). El agente lo busca en
+  `web_domain` (vhost de **su** `server_id`, solo lectura) y valida que la carpeta esté bajo `/var/www` y el usuario sea
+  `webN`; un sitio de otro servidor o un dato raro es un error, nunca una suposición.
+- `site.usage` devuelve `{bytes, files}` de la carpeta del sitio sin seguir enlaces (ISPConfig no informa lo usado).
+- `site.logs.read` (`source` `php` → `error.log`, `web` → `access.log`, hasta 200 líneas) lee `<sitio>/log/`, que ISPConfig
+  enlaza a `/var/log/ispconfig/httpd/<dominio>/`. Solo se lee si el destino real está en una de esas dos carpetas y es un
+  archivo regular: un enlace que el cliente apunte a otro sitio o a `/etc` se rechaza.
+- Las lecturas no se reutilizan ni se guardan en el diario una vez reportadas.
+- El inventario agrega `profile` e `ispconfig: {serverId, version}`, sin credenciales.
+
+```sh
+hostingctl agent install --profile ispconfig --control-url https://hosting.nubit.pe
+```
+
+En Control, la instalación de ISPConfig se vincula con el servidor de este agente (Admin → Hosting → Instalaciones); el
+portal le manda los comandos que el agente anuncia.
 
 Cada resultado se guarda en la SQLite de hostingctl (`agent_commands`) antes de reportarse. Si Control no responde, se
 reintenta en la siguiente vuelta sin volver a ejecutar el comando; si Control reenvía un trabajo con la misma clave de
@@ -335,7 +365,7 @@ hostingctl agent status
 journalctl -u hostingctl-agent -f
 ```
 
-Esto escribe `/etc/hostingctl/agent.env` (0600) con `NUBIT_CONTROL_URL` y `NUBIT_AGENT_TOKEN`, y el servicio
+Esto escribe `/etc/hostingctl/agent.env` (0600) con `NUBIT_CONTROL_URL`, `NUBIT_AGENT_TOKEN` y `NUBIT_AGENT_PROFILE`, y el servicio
 `hostingctl-agent` (`Restart=always`). Variables opcionales en ese archivo: `NUBIT_AGENT_POLL_INTERVAL` (`15s` por
 defecto, pausa tras un error) y `NUBIT_CONTROL_ALLOW_HTTP=1` (solo pruebas; sin ella se exige HTTPS salvo en loopback).
 `hostingctl agent uninstall` detiene y quita el servicio y conserva el archivo del token.

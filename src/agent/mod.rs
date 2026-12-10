@@ -13,7 +13,9 @@
 pub mod client;
 pub mod command;
 pub mod inventory;
+pub mod ispconfig;
 pub mod journal;
+pub mod site_ops;
 
 use std::{
     fs,
@@ -25,7 +27,8 @@ use color_eyre::eyre::{Context, Result, bail, eyre};
 
 use self::{
     client::{ControlClient, ReportOutcome},
-    command::AgentCommand,
+    command::{AgentCommand, Executor, IspPaths, Profile},
+    ispconfig::{DbDirectory, IspConfigConf},
 };
 use crate::{config::Config, deploy::DeployLock, store::Store};
 
@@ -43,6 +46,8 @@ pub struct Settings {
     pub token: String,
     pub poll_interval: Duration,
     pub allow_http: bool,
+    pub profile: Profile,
+    pub ispconfig_config: PathBuf,
 }
 
 impl Settings {
@@ -59,11 +64,17 @@ impl Settings {
             std::env::var("NUBIT_CONTROL_ALLOW_HTTP").as_deref(),
             Ok("1" | "true")
         );
+        let profile = Profile::parse(&std::env::var("NUBIT_AGENT_PROFILE").unwrap_or_default())?;
+        let ispconfig_config = std::env::var("NUBIT_ISPCONFIG_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(ispconfig::DEFAULT_CONFIG_PATH));
         Ok(Self {
             control_url,
             token,
             poll_interval,
             allow_http,
+            profile,
+            ispconfig_config,
         })
     }
 }
@@ -92,12 +103,14 @@ pub fn run(cfg: &Config, store: &Store) -> Result<()> {
     let client = ControlClient::new(&settings.control_url, &settings.token, settings.allow_http)?;
     let locks_dir = cfg.data_dir.join("locks");
     let binary = BinaryWatch::start();
+    let (executor, isp_conf) = build_executor(&settings)?;
 
     log(&format!(
-        "hostingctl agent v{} → {} (capacidades: {})",
+        "hostingctl agent v{} ({}) → {} (capacidades: {})",
         env!("CARGO_PKG_VERSION"),
+        settings.profile.as_str(),
         settings.control_url,
-        command::CAPABILITIES.join(", ")
+        settings.profile.capabilities().join(", ")
     ));
 
     let mut last_inventory: Option<Instant> = None;
@@ -128,7 +141,8 @@ pub fn run(cfg: &Config, store: &Store) -> Result<()> {
         }
 
         if last_inventory.is_none_or(|t| t.elapsed() >= INVENTORY_EVERY) {
-            match client.publish_inventory(&inventory::collect()) {
+            match client.publish_inventory(&inventory::collect(settings.profile, isp_conf.as_ref()))
+            {
                 Ok(()) => last_inventory = Some(Instant::now()),
                 Err(e) => log(&format!("{e}")),
             }
@@ -147,7 +161,7 @@ pub fn run(cfg: &Config, store: &Store) -> Result<()> {
         // aunque Control no acepte resultados ahora; quedan en el diario.
         let mut reporting = true;
         for cmd in &commands {
-            if let Err(e) = process(store, &locks_dir, cmd) {
+            if let Err(e) = process(store, &locks_dir, &executor, cmd) {
                 // Sin registro no se reporta nada: Control lo reenviará cuando
                 // venza la concesión, y el comando es idempotente.
                 log(&format!("comando {} ({}): {e}", cmd.id, cmd.kind));
@@ -166,8 +180,35 @@ pub fn run(cfg: &Config, store: &Store) -> Result<()> {
     }
 }
 
+/// Arma el ejecutor del perfil. En `ispconfig` lee `config.inc.php` y prueba
+/// la conexión a `dbispconfig` antes de aceptar trabajo.
+fn build_executor(settings: &Settings) -> Result<(Executor, Option<IspConfigConf>)> {
+    match settings.profile {
+        Profile::Containers => Ok((Executor::containers(), None)),
+        Profile::IspConfig => {
+            let conf = ispconfig::read_conf(&settings.ispconfig_config)?;
+            let directory = DbDirectory::new(conf.clone());
+            directory.check()?;
+            log(&format!(
+                "ISPConfig {} · server_id {}",
+                conf.version.as_deref().unwrap_or("?"),
+                conf.server_id
+            ));
+            Ok((
+                Executor::ispconfig(Box::new(directory), IspPaths::default()),
+                Some(conf),
+            ))
+        }
+    }
+}
+
 /// Ejecuta (o reutiliza) un comando y deja su resultado en el diario.
-pub fn process(store: &Store, locks_dir: &Path, cmd: &AgentCommand) -> Result<()> {
+pub fn process(
+    store: &Store,
+    locks_dir: &Path,
+    executor: &Executor,
+    cmd: &AgentCommand,
+) -> Result<()> {
     if journal::is_recorded(store, &cmd.id)? {
         // Control lo reenvió porque no recibió el resultado: se reporta el
         // registrado, no se vuelve a ejecutar.
@@ -185,7 +226,7 @@ pub fn process(store: &Store, locks_dir: &Path, cmd: &AgentCommand) -> Result<()
     let outcome = {
         let _lock =
             DeployLock::acquire(locks_dir, LOCK_NAME).wrap_err("tomando el lock del agente")?;
-        command::execute(cmd)
+        executor.execute(cmd)
     };
     log(&format!(
         "{} id={}: {}{}",
@@ -287,12 +328,15 @@ WantedBy=multi-user.target
     )
 }
 
-pub fn env_file(control_url: &str, token: &str) -> String {
-    format!("NUBIT_CONTROL_URL={control_url}\nNUBIT_AGENT_TOKEN={token}\n")
+pub fn env_file(control_url: &str, token: &str, profile: Profile) -> String {
+    format!(
+        "NUBIT_CONTROL_URL={control_url}\nNUBIT_AGENT_TOKEN={token}\nNUBIT_AGENT_PROFILE={}\n",
+        profile.as_str()
+    )
 }
 
 /// Escribe el env (0600) y la unidad, y arranca el servicio.
-pub fn install(binary: &str, control_url: &str, token: &str) -> Result<()> {
+pub fn install(binary: &str, control_url: &str, token: &str, profile: Profile) -> Result<()> {
     if binary.chars().any(char::is_whitespace) {
         bail!("la ruta del binario no puede tener espacios: {binary}");
     }
@@ -306,7 +350,7 @@ pub fn install(binary: &str, control_url: &str, token: &str) -> Result<()> {
     if let Some(dir) = env_path.parent() {
         fs::create_dir_all(dir).wrap_err_with(|| format!("creando {}", dir.display()))?;
     }
-    write_private(env_path, &env_file(&control_url, token))?;
+    write_private(env_path, &env_file(&control_url, token, profile))?;
 
     let unit_path = format!("/etc/systemd/system/{UNIT_NAME}.service");
     fs::write(&unit_path, unit_file(binary))
@@ -411,8 +455,8 @@ mod tests {
         let store = store();
         let locks = locks();
         let c = cmd("1", "system.ping", "k");
-        process(&store, &locks, &c).unwrap();
-        process(&store, &locks, &c).unwrap();
+        process(&store, &locks, &Executor::containers(), &c).unwrap();
+        process(&store, &locks, &Executor::containers(), &c).unwrap();
         assert_eq!(journal::pending(&store).unwrap().len(), 1);
     }
 
@@ -420,8 +464,20 @@ mod tests {
     fn a_new_job_with_the_same_key_reuses_the_success() {
         let store = store();
         let locks = locks();
-        process(&store, &locks, &cmd("1", "system.ping", "k")).unwrap();
-        process(&store, &locks, &cmd("2", "system.ping", "k")).unwrap();
+        process(
+            &store,
+            &locks,
+            &Executor::containers(),
+            &cmd("1", "system.ping", "k"),
+        )
+        .unwrap();
+        process(
+            &store,
+            &locks,
+            &Executor::containers(),
+            &cmd("2", "system.ping", "k"),
+        )
+        .unwrap();
         let pending = journal::pending(&store).unwrap();
         assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].outcome.output, pending[1].outcome.output);
@@ -430,7 +486,13 @@ mod tests {
     #[test]
     fn unsupported_commands_are_recorded_as_failures() {
         let store = store();
-        process(&store, &locks(), &cmd("1", "site.create", "k")).unwrap();
+        process(
+            &store,
+            &locks(),
+            &Executor::containers(),
+            &cmd("1", "site.create", "k"),
+        )
+        .unwrap();
         let pending = journal::pending(&store).unwrap();
         assert_eq!(pending[0].outcome.status, command::Status::Failed);
     }
@@ -439,7 +501,13 @@ mod tests {
     fn the_lock_is_released_after_each_command() {
         let store = store();
         let locks = locks();
-        process(&store, &locks, &cmd("1", "system.ping", "a")).unwrap();
+        process(
+            &store,
+            &locks,
+            &Executor::containers(),
+            &cmd("1", "system.ping", "a"),
+        )
+        .unwrap();
         assert_eq!(crate::deploy::active_deploy_pid(&locks), None);
     }
 
