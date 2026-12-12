@@ -194,6 +194,7 @@ hostingctl deploy setup vinka web \
 
 - Variables de entorno: `/opt/hosting/env/<cliente>/<app>.env` (`chmod 600`), configurable con `deploy_env_dir`.
 - Volúmenes: `--volume /opt/hosting/data/vinka:/app/var` (repetible).
+- Límites: `--memory 1g` y `--cpus 2` (también en `role-set`, por rol). Sin ellos el contenedor no tiene tope.
 - Sin `--health-path` se usa el `HEALTHCHECK` de la imagen; sin ninguno de los dos, solo se verifica que el contenedor siga corriendo 5 s.
 - La app corre en la red `deploy_network` (por defecto `hosting`), la misma que Caddy.
 - Durante el cambio corren dos webs a la vez con los mismos volúmenes. Un archivo que solo un proceso puede abrir rompe el arranque de la nueva (p. ej. Mercure de FrankenPHP guarda su historial en `/data/caddy/mercure.db`): no montes ese volumen en la web; el deploy falla sin cortar el tráfico si pasa.
@@ -222,7 +223,7 @@ hostingctl deploy role-set nubit vinka backup --kind worker --volume vinka_backu
 - `--timeout`: tiempo máximo de una tarea (600 s por defecto) o de apagado ordenado de un worker (30 s).
 - `--image-suffix -cron`: el rol usa la imagen hermana `<imagen>-cron` con el mismo tag que la web (p. ej. un cron liviano que el CI publica junto a la app). Las dos se descargan antes de empezar; la app debe desplegar por tag, no por digest. Las imágenes hermanas antiguas se limpian junto con las de la web.
 - Si un worker no arranca, la web nueva ya sirve: el deploy queda `failed` con ese detalle y el worker queda detenido para revisar sus logs.
-- Un rollback corre las tareas con la imagen anterior: las migraciones deben tolerarlo (solo agregar columnas y tablas, no borrarlas en el mismo release).
+- Un rollback corre las tareas con la imagen anterior: las migraciones deben tolerarlo (solo agregar columnas y tablas, no borrarlas en el mismo release). Si no lo toleran, usa `--skip-tasks` en `deploy run`, `deploy rollback` o en el `deploy`/`rollback` por SSH: la versión anterior arranca sin correr ninguna tarea, y el historial marca ese deploy con `(sin tareas)`.
 - `hostingctl deploy role-delete <cliente> <app> <rol> --yes` quita el rol y su contenedor. `deploy history` muestra redes y roles.
 
 ### Apps en una ruta de otro sitio
@@ -251,7 +252,7 @@ ssh-keygen -t ed25519 -N '' -C gha-vinka -f gha-vinka
 hostingctl deploy key-add gha-vinka --public-key gha-vinka.pub --app vinka/web
 ```
 
-La clave queda en `deploy_authorized_keys` (por defecto `/root/.ssh/authorized_keys`) con `restrict` y un comando forzado: solo puede pedir `deploy`, `rollback` o `history`, solo para las apps indicadas y solo con imágenes del repositorio configurado. Recomendado en `sshd_config`: `PermitRootLogin forced-commands-only`.
+La clave queda en `deploy_authorized_keys` (por defecto `/root/.ssh/authorized_keys`) con `restrict` y un comando forzado: solo puede pedir `deploy`, `rollback` o `history` (los dos primeros aceptan `--skip-tasks`), solo para las apps indicadas y solo con imágenes del repositorio configurado. Recomendado en `sshd_config`: `PermitRootLogin forced-commands-only`.
 
 Guarda la clave privada como secret `DEPLOY_SSH_KEY` del repo (u org) y la línea de `ssh-keyscan -t ed25519 <host>` como `VPS_KNOWN_HOST`.
 
@@ -294,6 +295,7 @@ El `GITHUB_TOKEN` del job sirve para descargar la imagen privada del mismo repo 
 ```sh
 hostingctl deploy history vinka web           # config, contenedor activo y últimos deploys
 hostingctl deploy rollback vinka web          # vuelve a la imagen exitosa anterior
+hostingctl deploy rollback vinka web --skip-tasks   # igual, sin correr las migraciones de la versión anterior
 hostingctl deploy run vinka web ghcr.io/nubitio/vinka:<tag>
 hostingctl deploy key-list
 hostingctl deploy key-delete gha-vinka --yes

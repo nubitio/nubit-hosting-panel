@@ -50,6 +50,9 @@ pub struct Options {
     pub actor: String,
     /// Credencial de un solo uso para descargar la imagen; nunca se guarda.
     pub registry: Option<RegistryAuth>,
+    /// No correr las tareas (p. ej. migraciones): para volver a una versión
+    /// anterior cuyas migraciones no deben correr sobre una base ya migrada.
+    pub skip_tasks: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -70,7 +73,13 @@ pub fn run(
     // Releer la app con el lock tomado: otro deploy pudo cambiar su upstream.
     let app = load_app(store, app_id)?;
     let plan = plan_containers(&app, docker::active_color(&container_base(&app)));
-    let record = store.start_deploy(&app.id, image_ref, &plan.next, &opts.actor)?;
+    // El historial muestra qué deploys no corrieron las migraciones.
+    let actor = if opts.skip_tasks {
+        format!("{} (sin tareas)", opts.actor)
+    } else {
+        opts.actor.clone()
+    };
+    let record = store.start_deploy(&app.id, image_ref, &plan.next, &actor)?;
     println!(
         "deploy {}/{} -> {} ({})",
         app.client_slug, app.slug, image_ref, plan.next
@@ -180,6 +189,10 @@ fn execute(
     }
 
     for role in roles.iter().filter(|r| r.kind == RoleKind::Task) {
+        if opts.skip_tasks {
+            println!("→ tarea {} omitida (--skip-tasks)", role.name);
+            continue;
+        }
         println!("→ tarea {}", role.name);
         run_task(cfg, app, target, role, &role_refs[&role.name])
             .wrap_err_with(|| format!("la tarea {} falló", role.name))?;
@@ -538,6 +551,7 @@ fn base_args(
     role: &str,
     name: &str,
     memory: Option<&str>,
+    cpus: Option<&str>,
     env_files: &[PathBuf],
     volumes: &[String],
 ) -> Vec<String> {
@@ -559,6 +573,10 @@ fn base_args(
     if let Some(memory) = memory {
         args.push("--memory".into());
         args.push(memory.to_string());
+    }
+    if let Some(cpus) = cpus {
+        args.push("--cpus".into());
+        args.push(cpus.to_string());
     }
     for env in env_files.iter().filter(|p| p.exists()) {
         args.push("--env-file".into());
@@ -584,6 +602,7 @@ fn run_args(
         "web",
         name,
         target.memory.as_deref(),
+        target.cpus.as_deref(),
         &[env_file(cfg, app)],
         &target.volumes,
     ));
@@ -629,6 +648,7 @@ fn role_args(
         &role.name,
         name,
         role.memory.as_deref(),
+        role.cpus.as_deref(),
         &role_env_files(cfg, app, role),
         &role.volumes,
     ));
@@ -715,6 +735,17 @@ pub fn validate_image_suffix(suffix: &str) -> Result<()> {
 pub fn validate_volume(volume: &str) -> Result<()> {
     if !volume.contains(':') || volume.chars().any(char::is_whitespace) {
         bail!("volumen inválido `{volume}`; usa origen:destino[:ro]");
+    }
+    Ok(())
+}
+
+/// CPUs para `docker run --cpus`: un número positivo, p. ej. `2` o `0.5`.
+pub fn validate_cpus(cpus: &str) -> Result<()> {
+    let valid = !cpus.is_empty()
+        && cpus.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && cpus.parse::<f64>().is_ok_and(|n| n > 0.0 && n.is_finite());
+    if !valid {
+        bail!("CPU inválida `{cpus}`; p. ej. 2 o 0.5");
     }
     Ok(())
 }
@@ -1327,6 +1358,9 @@ enum RemoteCommand {
         client: String,
         app: String,
         image: String,
+        /// No correr las tareas (migraciones) en este deploy
+        #[arg(long)]
+        skip_tasks: bool,
         #[command(flatten)]
         registry: RemoteRegistry,
     },
@@ -1334,6 +1368,9 @@ enum RemoteCommand {
     Rollback {
         client: String,
         app: String,
+        /// No correr las tareas (migraciones) con la imagen anterior
+        #[arg(long)]
+        skip_tasks: bool,
         #[command(flatten)]
         registry: RemoteRegistry,
     },
@@ -1376,23 +1413,31 @@ pub fn serve_ssh(cfg: &Config, store: &Store, key_name: &str) -> Result<()> {
 
     match cli.command {
         RemoteCommand::Deploy {
-            image, registry, ..
+            image,
+            skip_tasks,
+            registry,
+            ..
         } => {
-            let opts = remote_options(actor, registry)?;
+            let opts = remote_options(actor, registry, skip_tasks)?;
             run(cfg, store, &app_id, &image, &opts)
         }
-        RemoteCommand::Rollback { registry, .. } => {
-            let opts = remote_options(actor, registry)?;
+        RemoteCommand::Rollback {
+            skip_tasks,
+            registry,
+            ..
+        } => {
+            let opts = remote_options(actor, registry, skip_tasks)?;
             rollback(cfg, store, &app_id, &opts)
         }
         RemoteCommand::History { limit, .. } => print_history(store, &app_id, limit),
     }
 }
 
-fn remote_options(actor: String, registry: RemoteRegistry) -> Result<Options> {
+fn remote_options(actor: String, registry: RemoteRegistry, skip_tasks: bool) -> Result<Options> {
     Ok(Options {
         actor,
         registry: read_registry_auth(registry.registry_user, registry.token_stdin)?,
+        skip_tasks,
     })
 }
 
@@ -1470,6 +1515,7 @@ mod tests {
             health_timeout_secs: 60,
             volumes: vec!["web_data:/data".into()],
             memory: Some("512m".into()),
+            cpus: None,
             backup_db: false,
             networks: networks.iter().map(|n| n.to_string()).collect(),
             aliases: vec![],
@@ -1490,6 +1536,7 @@ mod tests {
             ],
             volumes: vec![],
             memory: Some("256m".into()),
+            cpus: None,
             health_cmd: None,
             replaces: None,
             timeout_secs: 30,
@@ -1885,6 +1932,57 @@ mod tests {
         assert!(matches!(cli.command, RemoteCommand::Deploy { .. }));
         assert!(RemoteCli::try_parse_from("rm -rf /".split_whitespace()).is_err());
         assert!(RemoteCli::try_parse_from("deploy nubit web".split_whitespace()).is_err());
+    }
+
+    #[test]
+    fn remote_cli_can_skip_tasks_on_deploy_and_rollback() {
+        let cli = RemoteCli::try_parse_from(
+            "deploy nubit web ghcr.io/nubitio/web:1 --skip-tasks".split_whitespace(),
+        )
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            RemoteCommand::Deploy {
+                skip_tasks: true,
+                ..
+            }
+        ));
+        let cli = RemoteCli::try_parse_from("rollback nubit web".split_whitespace()).unwrap();
+        assert!(matches!(
+            cli.command,
+            RemoteCommand::Rollback {
+                skip_tasks: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cpus_limit_reaches_the_web_and_the_roles() {
+        let dir = std::env::temp_dir().join(format!("hostingctl-cpus-{}", uuid::Uuid::new_v4()));
+        let cfg = config(&dir);
+        let mut t = target(&[]);
+        let args = run_args(&cfg, &app("x:80"), &t, "nubit_web_blue", "img:1");
+        assert!(flag_values(&args, "--cpus").is_empty());
+        t.cpus = Some("2".into());
+        let args = run_args(&cfg, &app("x:80"), &t, "nubit_web_blue", "img:1");
+        assert_eq!(flag_values(&args, "--cpus"), vec!["2"]);
+        let mut worker = role("worker", RoleKind::Worker);
+        worker.cpus = Some("0.5".into());
+        let args = role_args(&cfg, &app("x:80"), &t, &worker, "nubit_web_worker", "img:1");
+        assert_eq!(flag_values(&args, "--cpus"), vec!["0.5"]);
+    }
+
+    #[test]
+    fn cpus_must_be_a_positive_number() {
+        assert!(validate_cpus("2").is_ok());
+        assert!(validate_cpus("0.5").is_ok());
+        assert!(validate_cpus("").is_err());
+        assert!(validate_cpus("0").is_err());
+        assert!(validate_cpus("-1").is_err());
+        assert!(validate_cpus("1e3").is_err());
+        assert!(validate_cpus("inf").is_err());
+        assert!(validate_cpus("2 --privileged").is_err());
     }
 
     #[test]
