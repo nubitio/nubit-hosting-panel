@@ -27,6 +27,8 @@ pub struct DeployTarget {
     pub volumes: Vec<String>,
     /// Límite de memoria para `docker run --memory`, p. ej. `512m`.
     pub memory: Option<String>,
+    /// Límite de CPU para `docker run --cpus`, p. ej. `2` o `0.5`.
+    pub cpus: Option<String>,
     /// Respaldar las bases de la app antes de pasarle tráfico a la versión nueva.
     pub backup_db: bool,
     /// Redes Docker adicionales (p. ej. la del stack con la base de datos) a las
@@ -76,6 +78,8 @@ pub struct DeployRole {
     pub command: Vec<String>,
     pub volumes: Vec<String>,
     pub memory: Option<String>,
+    /// Límite de CPU (`docker run --cpus`).
+    pub cpus: Option<String>,
     /// HEALTHCHECK propio del worker; sin él se desactiva el de la imagen.
     pub health_cmd: Option<String>,
     /// Contenedor ajeno (p. ej. de Portainer) que este worker reemplaza: se
@@ -352,6 +356,11 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS agent_commands_idempotency ON agent_commands(idempotency_key, status);
     CREATE INDEX IF NOT EXISTS agent_commands_pending ON agent_commands(reported_at, finished_at);
+    "#,
+    // v11 — límite de CPU de la web y de cada rol
+    r#"
+    ALTER TABLE deploy_targets ADD COLUMN cpus TEXT;
+    ALTER TABLE deploy_roles ADD COLUMN cpus TEXT;
     "#,
 ];
 
@@ -934,12 +943,12 @@ impl Store {
 impl Store {
     pub fn upsert_deploy_target(&self, target: &DeployTarget) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO deploy_targets (app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at, networks, aliases)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO deploy_targets (app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at, networks, aliases, cpus)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(app_id) DO UPDATE SET image = excluded.image, port = excluded.port,
                 health_path = excluded.health_path, health_timeout_secs = excluded.health_timeout_secs,
                 volumes = excluded.volumes, memory = excluded.memory, backup_db = excluded.backup_db,
-                networks = excluded.networks, aliases = excluded.aliases",
+                networks = excluded.networks, aliases = excluded.aliases, cpus = excluded.cpus",
             params![
                 target.app_id,
                 target.image,
@@ -952,6 +961,7 @@ impl Store {
                 target.created_at.to_rfc3339(),
                 serde_json::to_string(&target.networks)?,
                 serde_json::to_string(&target.aliases)?,
+                target.cpus,
             ],
         )?;
         Ok(())
@@ -959,7 +969,7 @@ impl Store {
 
     pub fn deploy_target(&self, app_id: &str) -> Result<Option<DeployTarget>> {
         let mut stmt = self.conn.prepare(
-            "SELECT app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at, networks, aliases
+            "SELECT app_id, image, port, health_path, health_timeout_secs, volumes, memory, backup_db, created_at, networks, aliases, cpus
              FROM deploy_targets WHERE app_id = ?1",
         )?;
         let mut rows = stmt.query_map([app_id], |row| {
@@ -974,6 +984,7 @@ impl Store {
                 health_timeout_secs: row.get::<_, i64>(4)?.max(1) as u64,
                 volumes: json_column(5, &volumes)?,
                 memory: row.get(6)?,
+                cpus: row.get(11)?,
                 backup_db: row.get(7)?,
                 networks: json_column(9, &networks)?,
                 aliases: json_column(10, &aliases)?,
@@ -992,12 +1003,12 @@ impl Store {
             bail!("el rol necesita un comando");
         }
         self.conn.execute(
-            "INSERT INTO deploy_roles (app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at, app_env, image_suffix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO deploy_roles (app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at, app_env, image_suffix, cpus)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(app_id, name) DO UPDATE SET kind = excluded.kind, command = excluded.command,
                 volumes = excluded.volumes, memory = excluded.memory, health_cmd = excluded.health_cmd,
                 replaces = excluded.replaces, timeout_secs = excluded.timeout_secs, app_env = excluded.app_env,
-                image_suffix = excluded.image_suffix",
+                image_suffix = excluded.image_suffix, cpus = excluded.cpus",
             params![
                 role.app_id,
                 role.name,
@@ -1011,6 +1022,7 @@ impl Store {
                 role.created_at.to_rfc3339(),
                 role.app_env,
                 role.image_suffix,
+                role.cpus,
             ],
         )?;
         Ok(())
@@ -1030,7 +1042,7 @@ impl Store {
     /// Roles de la app en orden de nombre: las tareas corren en ese orden.
     pub fn list_deploy_roles(&self, app_id: &str) -> Result<Vec<DeployRole>> {
         let mut stmt = self.conn.prepare(
-            "SELECT app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at, app_env, image_suffix
+            "SELECT app_id, name, kind, command, volumes, memory, health_cmd, replaces, timeout_secs, created_at, app_env, image_suffix, cpus
              FROM deploy_roles WHERE app_id = ?1 ORDER BY name",
         )?;
         let rows = stmt.query_map([app_id], |row| {
@@ -1050,6 +1062,7 @@ impl Store {
                 command: json_column(3, &command)?,
                 volumes: json_column(4, &volumes)?,
                 memory: row.get(5)?,
+                cpus: row.get(12)?,
                 health_cmd: row.get(6)?,
                 replaces: row.get(7)?,
                 timeout_secs: row.get::<_, i64>(8)?.max(1) as u64,
@@ -1390,6 +1403,7 @@ mod tests {
                 health_timeout_secs: 60,
                 volumes: vec!["/srv/web:/data".into()],
                 memory: Some("512m".into()),
+                cpus: Some("2".into()),
                 backup_db: true,
                 networks: vec!["web_default".into()],
                 aliases: vec!["php".into()],
@@ -1401,6 +1415,7 @@ mod tests {
         assert_eq!(target.volumes, vec!["/srv/web:/data"]);
         assert_eq!(target.networks, vec!["web_default"]);
         assert_eq!(target.aliases, vec!["php"]);
+        assert_eq!(target.cpus.as_deref(), Some("2"));
         assert!(target.backup_db);
 
         let role = |name: &str, kind| DeployRole {
@@ -1414,6 +1429,7 @@ mod tests {
             ],
             volumes: vec![],
             memory: Some("256m".into()),
+            cpus: None,
             health_cmd: None,
             replaces: Some("web-worker-1".into()),
             timeout_secs: 30,

@@ -179,6 +179,9 @@ enum DeploySubcommand {
         /// Límite de memoria, p. ej. 512m
         #[arg(long)]
         memory: Option<String>,
+        /// Límite de CPU, p. ej. 2 o 0.5
+        #[arg(long)]
+        cpus: Option<String>,
         /// Respaldar las bases de la app antes de arrancar la versión nueva
         #[arg(long)]
         backup_db: bool,
@@ -206,6 +209,9 @@ enum DeploySubcommand {
         /// Límite de memoria, p. ej. 256m
         #[arg(long)]
         memory: Option<String>,
+        /// Límite de CPU, p. ej. 1 o 0.5
+        #[arg(long)]
+        cpus: Option<String>,
         /// HEALTHCHECK del worker (comando de shell); sin él se desactiva el de la imagen
         #[arg(long)]
         health_cmd: Option<String>,
@@ -238,6 +244,9 @@ enum DeploySubcommand {
         client: String,
         slug: String,
         image_ref: String,
+        /// No correr las tareas (migraciones) en este deploy
+        #[arg(long)]
+        skip_tasks: bool,
         #[arg(long)]
         registry_user: Option<String>,
         /// Leer el token del registro desde stdin (no se guarda)
@@ -248,6 +257,9 @@ enum DeploySubcommand {
     Rollback {
         client: String,
         slug: String,
+        /// No correr las tareas (migraciones) con la imagen anterior
+        #[arg(long)]
+        skip_tasks: bool,
         #[arg(long)]
         registry_user: Option<String>,
         #[arg(long)]
@@ -1453,6 +1465,7 @@ fn main() -> Result<()> {
                 health_timeout,
                 volumes,
                 memory,
+                cpus,
                 backup_db,
                 networks,
                 aliases,
@@ -1469,6 +1482,9 @@ fn main() -> Result<()> {
                 }
                 if let Some(memory) = &memory {
                     deploy::validate_memory(memory)?;
+                }
+                if let Some(cpus) = &cpus {
+                    deploy::validate_cpus(cpus)?;
                 }
                 for network in &networks {
                     deploy::validate_docker_name("red", network)?;
@@ -1487,6 +1503,7 @@ fn main() -> Result<()> {
                     health_timeout_secs: health_timeout,
                     volumes,
                     memory,
+                    cpus,
                     backup_db,
                     networks,
                     aliases,
@@ -1507,6 +1524,7 @@ fn main() -> Result<()> {
                 kind,
                 volumes,
                 memory,
+                cpus,
                 health_cmd,
                 replaces,
                 timeout,
@@ -1524,6 +1542,9 @@ fn main() -> Result<()> {
                 }
                 if let Some(memory) = &memory {
                     deploy::validate_memory(memory)?;
+                }
+                if let Some(cpus) = &cpus {
+                    deploy::validate_cpus(cpus)?;
                 }
                 if let Some(old) = &replaces {
                     if kind == store::RoleKind::Task {
@@ -1548,6 +1569,7 @@ fn main() -> Result<()> {
                     command,
                     volumes,
                     memory,
+                    cpus,
                     health_cmd,
                     replaces,
                     timeout_secs: timeout.unwrap_or(default_timeout),
@@ -1584,6 +1606,7 @@ fn main() -> Result<()> {
                 client,
                 slug,
                 image_ref,
+                skip_tasks,
                 registry_user,
                 token_stdin,
             } => {
@@ -1591,12 +1614,14 @@ fn main() -> Result<()> {
                 let opts = deploy::Options {
                     actor: local_actor(),
                     registry: deploy::read_registry_auth(registry_user, token_stdin)?,
+                    skip_tasks,
                 };
                 deploy::run(&cfg, &store, &app.id, &image_ref, &opts)?;
             }
             DeploySubcommand::Rollback {
                 client,
                 slug,
+                skip_tasks,
                 registry_user,
                 token_stdin,
             } => {
@@ -1604,6 +1629,7 @@ fn main() -> Result<()> {
                 let opts = deploy::Options {
                     actor: local_actor(),
                     registry: deploy::read_registry_auth(registry_user, token_stdin)?,
+                    skip_tasks,
                 };
                 deploy::rollback(&cfg, &store, &app.id, &opts)?;
             }
@@ -1629,6 +1655,9 @@ fn main() -> Result<()> {
                         }
                         if !t.aliases.is_empty() {
                             println!("alias:   {}", t.aliases.join(", "));
+                        }
+                        if let Some(cpus) = &t.cpus {
+                            println!("cpus:    {cpus}");
                         }
                         println!("serving: {}", app.upstream);
                         for role in store.list_deploy_roles(&app.id)? {
