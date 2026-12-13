@@ -2558,21 +2558,25 @@ fn run_stack(store: &Store, command: StackSubcommand) -> Result<()> {
                 if value.is_empty() {
                     bail!("valor vacío: no se escribió nada");
                 }
-                let previous = stack::read_secret(&file)?;
-                let warnings = stack::write_secret(&file, &value)?;
+                let existed = file.exists();
+                stack::write_secret(&file, &value)?;
+                // Solo nombres: nunca se compara ni se imprime el valor.
                 let changes = envfile::Diff {
-                    added: if previous.is_none() {
-                        vec![secret.clone()]
-                    } else {
+                    added: if existed {
                         vec![]
+                    } else {
+                        vec![secret.clone()]
                     },
-                    changed: if previous.as_deref().is_some_and(|p| p != value) {
+                    changed: if existed {
                         vec![secret.clone()]
                     } else {
                         vec![]
                     },
                     removed: vec![],
                 };
+                let warnings: Vec<String> = stack::secret_permission_warning(&file)
+                    .into_iter()
+                    .collect();
                 stack::report_saved(&st, &file.display().to_string(), &changes, &warnings);
             }
             StackSecretSubcommand::Get { name, secret } => {

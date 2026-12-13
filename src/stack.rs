@@ -973,32 +973,41 @@ pub fn read_secret(path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Tamaño en bytes sin leer el contenido; `None` si no existe.
+pub fn secret_size(path: &Path) -> Option<u64> {
+    fs::metadata(path).ok().map(|m| m.len())
+}
+
 /// Escribe el secreto sin salto de línea final (se lee entero). Un archivo nuevo
 /// queda 0644 para que un contenedor que no corre como root pueda leerlo
 /// (compose lo monta tal cual): lo protege la carpeta, que se crea 0700. Un
 /// archivo existente conserva sus permisos.
-pub fn write_secret(path: &Path, value: &str) -> Result<Vec<String>> {
+pub fn write_secret(path: &Path, value: &str) -> Result<()> {
     if value.contains('\0') {
         bail!("el secreto no puede tener bytes nulos");
     }
-    envfile::replace_file(path, value, 0o644)?;
-    let mut warnings = Vec::new();
+    envfile::replace_file(path, value, 0o644)
+}
+
+/// Aviso si otros usuarios del servidor pueden leer el archivo de un secreto.
+pub fn secret_permission_warning(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Some(dir) = path.parent()
-            && let Ok(meta) = fs::metadata(dir)
-            && meta.permissions().mode() & 0o001 != 0
-            && fs::metadata(path)?.permissions().mode() & 0o004 != 0
-        {
-            warnings.push(format!(
+        let dir = path.parent()?;
+        let dir_open = fs::metadata(dir).ok()?.permissions().mode() & 0o001 != 0;
+        let file_readable = fs::metadata(path).ok()?.permissions().mode() & 0o004 != 0;
+        if dir_open && file_readable {
+            return Some(format!(
                 "{} deja entrar a otros usuarios del servidor y el secreto es legible: \
                  chmod 700 a la carpeta (o 600 al archivo si el contenedor corre como root)",
                 dir.display()
             ));
         }
     }
-    Ok(warnings)
+    #[cfg(not(unix))]
+    let _ = path;
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1070,9 +1079,9 @@ pub fn print_check(stack: &Stack) -> Result<bool> {
     if !model.secrets.is_empty() {
         println!("\nsecretos de archivo:");
         for s in &model.secrets {
-            let state = match read_secret(&s.file)? {
-                Some(v) if v.is_empty() => "VACÍO".to_string(),
-                Some(v) => format!("{} car.", v.chars().count()),
+            let state = match secret_size(&s.file) {
+                Some(0) => "VACÍO".to_string(),
+                Some(bytes) => format!("{bytes} bytes"),
                 None => "FALTA EL ARCHIVO".to_string(),
             };
             println!(
@@ -1111,9 +1120,9 @@ pub fn print_secrets(stack: &Stack) -> Result<()> {
         println!("el yml no declara secretos de archivo (secrets: <nombre>: file: ...)");
     }
     for s in &model.secrets {
-        let state = match read_secret(&s.file)? {
-            Some(v) if v.is_empty() => "vacío".to_string(),
-            Some(v) => format!("•••••• ({} car.)", v.chars().count()),
+        let state = match secret_size(&s.file) {
+            Some(0) => "vacío".to_string(),
+            Some(bytes) => format!("•••••• ({bytes} bytes)"),
             None => "falta el archivo".to_string(),
         };
         println!(
@@ -1295,6 +1304,8 @@ mod tests {
         write_secret(&path, "uno").unwrap();
         write_secret(&path, "dos").unwrap();
         assert_eq!(read_secret(&path).unwrap().as_deref(), Some("dos"));
+        assert_eq!(secret_size(&path), Some(3));
+        assert_eq!(secret_size(&dir.join("nope")), None);
         assert_eq!(envfile::history(&path).unwrap().len(), 1);
         #[cfg(unix)]
         {
@@ -1302,6 +1313,9 @@ mod tests {
             let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode(&path), 0o644);
             assert_eq!(mode(&dir.join("secrets")), 0o700);
+            assert!(secret_permission_warning(&path).is_none());
+            fs::set_permissions(dir.join("secrets"), fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(secret_permission_warning(&path).is_some());
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
             write_secret(&path, "tres").unwrap();
             assert_eq!(mode(&path), 0o600);

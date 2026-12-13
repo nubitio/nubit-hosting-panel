@@ -2342,12 +2342,14 @@ fn try_submit(state: &mut TuiState, store: &Store, cfg: &Config) -> Result<()> {
                     color_eyre::eyre::bail!("el secreto no puede quedar vacío");
                 }
                 let model = stack::model(&st)?;
-                stack::write_secret(&model.secret(&secret)?.file, &data[1])
+                let file = model.secret(&secret)?.file.clone();
+                stack::write_secret(&file, &data[1])?;
+                Ok(stack::secret_permission_warning(&file))
             });
             match result {
-                Ok(warnings) => {
+                Ok(warning) => {
                     let mut message = format!("✓ secreto {secret} guardado — A: aplicar");
-                    if let Some(w) = warnings.first() {
+                    if let Some(w) = warning {
                         message = format!("{message}   aviso: {w}");
                     }
                     state.show_stack(store, &name, StackView::Secrets, Some(message))

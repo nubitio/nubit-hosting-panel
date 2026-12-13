@@ -789,11 +789,14 @@ pub fn report_saved(app: &App, target: &Target, changes: &Diff, file: &EnvFile) 
 pub fn parse_assignment(arg: &str) -> Result<(String, String)> {
     match arg.split_once('=') {
         Some((key, value)) => Ok((key.to_string(), value.to_string())),
-        None => Ok((arg.to_string(), read_secret(&format!("valor de {arg}: "))?)),
+        None => Ok((
+            arg.to_string(),
+            prompt_hidden(&format!("valor de {arg}: "))?,
+        )),
     }
 }
 
-fn read_secret(prompt: &str) -> Result<String> {
+fn prompt_hidden(prompt: &str) -> Result<String> {
     if !io::stdin().is_terminal() {
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line)?;
