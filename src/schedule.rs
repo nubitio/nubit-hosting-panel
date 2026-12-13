@@ -22,6 +22,12 @@ pub const UPDATE: Job = Job {
     randomized_delay_secs: 1800,
 };
 
+pub const IMAGE_PRUNE: Job = Job {
+    name: "hostingctl-image-prune",
+    description: "Unused Docker image cleanup",
+    randomized_delay_secs: 1800,
+};
+
 impl Job {
     fn service_path(&self) -> String {
         format!("/etc/systemd/system/{}.service", self.name)

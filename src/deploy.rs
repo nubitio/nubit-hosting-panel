@@ -984,8 +984,9 @@ fn prune_images(
 ) -> Result<Vec<String>> {
     let history = store.list_deploys(app_id, 200)?;
     let kept = with_siblings(image, &refs_to_keep(&history, image, keep), suffixes);
-    let mut keep_ids: std::collections::HashSet<String> =
-        kept.iter().filter_map(|r| image_id(r)).collect();
+    // Otras apps pueden desplegar el mismo repositorio (p. ej. dev y prod): sus
+    // imágenes de rollback tampoco se tocan.
+    let mut keep_ids = rollback_image_ids(store, keep)?;
     keep_ids.extend(container_image_ids()?);
 
     let mut removed = Vec::new();
@@ -999,6 +1000,30 @@ fn prune_images(
         }
     }
     Ok(removed)
+}
+
+/// Ids de las imágenes que cada app guarda para rollback: las de sus últimos
+/// `keep` deploys exitosos, con las hermanas de sus roles.
+pub fn rollback_image_ids(store: &Store, keep: usize) -> Result<std::collections::HashSet<String>> {
+    let mut ids = std::collections::HashSet::new();
+    for app in store.list_apps()? {
+        let Some(target) = store.deploy_target(&app.id)? else {
+            continue;
+        };
+        let history = store.list_deploys(&app.id, 200)?;
+        let suffixes: Vec<String> = store
+            .list_deploy_roles(&app.id)?
+            .into_iter()
+            .filter_map(|r| r.image_suffix)
+            .collect();
+        let refs = with_siblings(
+            &target.image,
+            &refs_to_keep(&history, &target.image, keep),
+            &suffixes,
+        );
+        ids.extend(refs.iter().filter_map(|r| image_id(r)));
+    }
+    Ok(ids)
 }
 
 /// Imágenes del historial de este repositorio que no están entre las conservadas.
