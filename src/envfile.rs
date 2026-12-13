@@ -506,8 +506,17 @@ pub(crate) fn replace_file(path: &Path, contents: &str, new_mode: u32) -> Result
         }
         let history = dir.join(HISTORY_DIR);
         create_private_dir(&history)?;
-        let stamp = Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
-        let backup = history.join(format!("{}.{stamp}", file_name(path)?));
+        // Dos guardados en el mismo milisegundo chocarían: el segundo usa el siguiente
+        // (el orden de las versiones se mantiene).
+        let mut at = Utc::now();
+        let backup = loop {
+            let stamp = at.format("%Y%m%dT%H%M%S%.3fZ");
+            let candidate = history.join(format!("{}.{stamp}", file_name(path)?));
+            if !candidate.exists() {
+                break candidate;
+            }
+            at += chrono::Duration::milliseconds(1);
+        };
         write_with_mode(&backup, &fs::read(path)?, 0o600)?;
         prune_history(&history, &file_name(path)?)?;
     }
