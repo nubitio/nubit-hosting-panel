@@ -141,6 +141,22 @@ pub struct App {
     pub created_at: DateTime<Utc>,
 }
 
+/// Un proyecto de compose registrado: hostingctl gestiona su `.env` y sus
+/// secretos, nunca su yml.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Stack {
+    pub id: String,
+    pub name: String,
+    pub dir: std::path::PathBuf,
+    /// Nombre del proyecto de compose (label `com.docker.compose.project`).
+    pub project: String,
+    /// Archivo de compose; sin él se busca el de compose por defecto en `dir`.
+    pub compose_file: Option<std::path::PathBuf>,
+    /// Archivo de interpolación; sin él, `<dir>/.env`.
+    pub env_file: Option<std::path::PathBuf>,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DbServer {
     pub id: String,
@@ -361,6 +377,19 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE deploy_targets ADD COLUMN cpus TEXT;
     ALTER TABLE deploy_roles ADD COLUMN cpus TEXT;
+    "#,
+    // v12 — stacks de compose (base de datos, Redis, Mercure...) cuyas variables
+    // y secretos gestiona hostingctl sin ser dueño del yml
+    r#"
+    CREATE TABLE IF NOT EXISTS stacks (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        dir TEXT NOT NULL,
+        project TEXT NOT NULL,
+        compose_file TEXT,
+        env_file TEXT,
+        created_at TEXT NOT NULL
+    );
     "#,
 ];
 
@@ -1214,6 +1243,94 @@ impl Store {
         )?;
         if changed == 0 {
             bail!("app no encontrada: {}", app_id);
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    pub fn add_stack(
+        &self,
+        name: &str,
+        dir: &std::path::Path,
+        project: &str,
+        compose_file: Option<&std::path::Path>,
+        env_file: Option<&std::path::Path>,
+    ) -> Result<Stack> {
+        validate_slug(name)?;
+        let stack = Stack {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            dir: dir.to_path_buf(),
+            project: project.to_string(),
+            compose_file: compose_file.map(|p| p.to_path_buf()),
+            env_file: env_file.map(|p| p.to_path_buf()),
+            created_at: Utc::now(),
+        };
+        let path = |p: &Option<std::path::PathBuf>| p.as_ref().map(|p| p.display().to_string());
+        self.conn
+            .execute(
+                "INSERT INTO stacks (id, name, dir, project, compose_file, env_file, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    stack.id,
+                    stack.name,
+                    stack.dir.display().to_string(),
+                    stack.project,
+                    path(&stack.compose_file),
+                    path(&stack.env_file),
+                    stack.created_at.to_rfc3339()
+                ],
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(f, _)
+                    if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    color_eyre::eyre::eyre!("ya existe un stack llamado {name}")
+                }
+                other => other.into(),
+            })?;
+        Ok(stack)
+    }
+
+    pub fn list_stacks(&self) -> Result<Vec<Stack>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, dir, project, compose_file, env_file, created_at
+             FROM stacks ORDER BY name",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let compose: Option<String> = row.get(4)?;
+                let env: Option<String> = row.get(5)?;
+                Ok(Stack {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    dir: std::path::PathBuf::from(row.get::<_, String>(2)?),
+                    project: row.get(3)?,
+                    compose_file: compose.map(std::path::PathBuf::from),
+                    env_file: env.map(std::path::PathBuf::from),
+                    created_at: row.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn stack(&self, name: &str) -> Result<Stack> {
+        self.list_stacks()?
+            .into_iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| {
+                color_eyre::eyre::eyre!("stack no encontrado: {name} (hostingctl stack list)")
+            })
+    }
+
+    pub fn delete_stack(&self, name: &str) -> Result<()> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM stacks WHERE name = ?1", [name])?;
+        if changed == 0 {
+            bail!("stack no encontrado: {name}");
         }
         Ok(())
     }

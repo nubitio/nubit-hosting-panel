@@ -29,9 +29,10 @@ use std::collections::HashMap;
 use crate::{
     backup, caddy,
     config::Config,
-    db, docker, doctor, envfile, ssh,
+    db, docker, doctor, envfile, ssh, stack,
     store::{
-        App as HostingApp, Client, DatabaseGrant, DbServer, DomainAlias, SshKey, SshUser, Store,
+        App as HostingApp, Client, DatabaseGrant, DbServer, DomainAlias, SshKey, SshUser, Stack,
+        Store,
     },
     wp,
 };
@@ -130,6 +131,7 @@ enum ActiveTab {
     Databases,
     Backups,
     Ssh,
+    Stacks,
 }
 
 impl ActiveTab {
@@ -141,6 +143,7 @@ impl ActiveTab {
             Self::Databases => 3,
             Self::Backups => 4,
             Self::Ssh => 5,
+            Self::Stacks => 6,
         }
     }
     fn from_index(i: usize) -> Self {
@@ -150,14 +153,15 @@ impl ActiveTab {
             3 => Self::Databases,
             4 => Self::Backups,
             5 => Self::Ssh,
+            6 => Self::Stacks,
             _ => Self::Dashboard,
         }
     }
     fn next(self) -> Self {
-        Self::from_index((self.index() + 1) % 6)
+        Self::from_index((self.index() + 1) % 7)
     }
     fn prev(self) -> Self {
-        Self::from_index((self.index() + 5) % 6)
+        Self::from_index((self.index() + 6) % 7)
     }
 }
 
@@ -291,6 +295,9 @@ enum FormKind {
     WpStart,
     WpMigration,
     EnvVar,
+    AddStack,
+    StackVar,
+    StackSecret,
 }
 
 #[derive(Clone, Copy)]
@@ -304,6 +311,9 @@ enum ConfirmKind {
     DeleteAlias,
     EnvUnset,
     EnvApply,
+    StackUnset,
+    StackApply,
+    StackForget,
 }
 
 enum Modal {
@@ -330,6 +340,7 @@ enum Modal {
     Logs(LogsModal),
     Shell(Box<ShellModal>),
     Env(Box<EnvModal>),
+    Stack(Box<StackModal>),
 }
 
 enum JobEvent {
@@ -402,6 +413,185 @@ impl EnvModal {
         ]
         .join("\u{1f}")
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StackView {
+    Vars,
+    Secrets,
+    Services,
+}
+
+/// Una fila de la ventana de un stack: variable del `.env` o del yml, o secreto.
+struct StackRow {
+    key: String,
+    /// `None`: el yml la usa y el `.env` no la tiene, o el secreto no tiene archivo.
+    value: Option<String>,
+    used_by: String,
+    note: &'static str,
+}
+
+/// `.env`, secretos y servicios de un stack de compose.
+struct StackModal {
+    stack: Stack,
+    view: StackView,
+    rows: Vec<StackRow>,
+    services: Vec<(bool, String)>,
+    pending: Vec<String>,
+    problems: Vec<String>,
+    warnings: Vec<String>,
+    model: Option<stack::Model>,
+    env: stack::DotEnv,
+    table: TableState,
+    reveal: bool,
+    message: Option<String>,
+}
+
+impl StackModal {
+    fn open(stack: Stack, view: StackView, message: Option<String>) -> Self {
+        let mut modal = Self {
+            stack,
+            view,
+            rows: Vec::new(),
+            services: Vec::new(),
+            pending: Vec::new(),
+            problems: Vec::new(),
+            warnings: Vec::new(),
+            model: None,
+            env: stack::DotEnv::default(),
+            table: TableState::default(),
+            reveal: false,
+            message,
+        };
+        modal.load();
+        modal
+    }
+
+    /// Relee `.env`, yml (vía compose) y contenedores.
+    fn load(&mut self) {
+        self.problems.clear();
+        self.env = match stack::load_env(&stack::env_path(&self.stack)) {
+            Ok(env) => env,
+            Err(e) => {
+                self.problems.push(format!("{e:#}"));
+                stack::DotEnv::default()
+            }
+        };
+        self.warnings = self.env.warnings();
+        self.model = match stack::model(&self.stack) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                self.problems.push(format!("{e:#}"));
+                None
+            }
+        };
+        match stack::validate(&self.stack) {
+            Ok(w) => self.warnings.extend(w),
+            Err(e) => self.problems.push(format!("{e:#}")),
+        }
+        match stack::status(&self.stack) {
+            Ok(states) => {
+                self.pending = states
+                    .iter()
+                    .filter(|s| s.is_pending())
+                    .map(|s| s.service.clone())
+                    .collect();
+                self.services = states.iter().map(|s| s.line()).collect();
+            }
+            Err(e) => {
+                self.pending.clear();
+                self.services = vec![(false, format!("{e:#}"))];
+            }
+        }
+        self.rebuild_rows();
+    }
+
+    fn rebuild_rows(&mut self) {
+        self.rows = match self.view {
+            StackView::Vars => stack_var_rows(&self.env, self.model.as_ref()),
+            StackView::Secrets => self
+                .model
+                .as_ref()
+                .map(|m| {
+                    m.secrets
+                        .iter()
+                        .map(|s| {
+                            let value = stack::read_secret(&s.file).ok().flatten();
+                            StackRow {
+                                key: s.name.clone(),
+                                note: if value.is_none() { "falta archivo" } else { "" },
+                                value,
+                                used_by: s.services.join(", "),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            StackView::Services => Vec::new(),
+        };
+        let len = self.rows.len();
+        match self.table.selected() {
+            _ if len == 0 => self.table.select(None),
+            Some(i) if i >= len => self.table.select(Some(len - 1)),
+            None => self.table.select(Some(0)),
+            _ => {}
+        }
+    }
+
+    fn selected(&self) -> Option<&StackRow> {
+        self.table.selected().and_then(|i| self.rows.get(i))
+    }
+
+    fn payload(&self, key: &str) -> String {
+        format!("{}\u{1f}{key}", self.stack.name)
+    }
+}
+
+/// Las variables del `.env` (con quién las usa) y, al final, las que el yml usa
+/// y el `.env` no tiene.
+fn stack_var_rows(env: &stack::DotEnv, model: Option<&stack::Model>) -> Vec<StackRow> {
+    let unused = model.map(|m| m.unused(env)).unwrap_or_default();
+    let mut rows: Vec<StackRow> = env
+        .vars()
+        .into_iter()
+        .map(|(key, value)| StackRow {
+            used_by: model.map(|m| m.used_by(&key)).unwrap_or_default(),
+            note: if unused.contains(&key) { "sin uso" } else { "" },
+            key,
+            value: Some(value),
+        })
+        .collect();
+    if let Some(model) = model {
+        for (key, var) in &model.refs {
+            if env.get(key).is_some() {
+                continue;
+            }
+            rows.push(StackRow {
+                key: key.clone(),
+                value: None,
+                used_by: model.used_by(key),
+                note: if var.required {
+                    "FALTA: compose no arranca"
+                } else if var.needs_value {
+                    "falta: queda vacía"
+                } else {
+                    "usa el default"
+                },
+            });
+        }
+    }
+    rows
+}
+
+fn decode_stack_payload(payload: &str) -> (String, String) {
+    let (name, key) = payload.split_once('\u{1f}').unwrap_or((payload, ""));
+    (name.to_string(), key.to_string())
+}
+
+/// A qué ventana volver tras abrir el editor externo.
+enum Reopen {
+    Env(String),
+    Stack(String),
 }
 
 struct EnvRef {
@@ -528,7 +718,9 @@ struct TuiState {
     status: String,
     modal: Modal,
     /// Argumentos de `hostingctl env edit` a correr fuera de la TUI (editor externo).
-    editor_request: Option<Vec<String>>,
+    editor_request: Option<(Vec<String>, Reopen)>,
+    stacks: Vec<Stack>,
+    stacks_table: TableState,
 }
 
 impl TuiState {
@@ -565,6 +757,8 @@ impl TuiState {
             status: String::new(),
             modal: Modal::None,
             editor_request: None,
+            stacks: store.list_stacks()?,
+            stacks_table: TableState::default(),
             apps,
         };
         s.refresh_container_status();
@@ -580,6 +774,7 @@ impl TuiState {
         self.backups = scan_backups(&cfg.backup_dir);
         self.ssh_users = store.list_ssh_users()?;
         self.ssh_keys = store.list_ssh_keys()?;
+        self.stacks = store.list_stacks()?;
         self.doctor_checks = doctor::run(cfg, store).unwrap_or_default();
         self.doctor_loaded = true;
         self.sys_info = load_sys_info();
@@ -673,6 +868,7 @@ impl TuiState {
                 let len = self.filtered_clients().len();
                 nav_down(&mut self.clients_table, len);
             }
+            (ActiveTab::Stacks, _) => nav_down(&mut self.stacks_table, self.stacks.len()),
             (ActiveTab::Apps, _) => match self.app_focus {
                 AppFocus::Apps => {
                     let len = self.filtered_apps_view().len();
@@ -711,6 +907,7 @@ impl TuiState {
                 let len = self.filtered_clients().len();
                 nav_up(&mut self.clients_table, len);
             }
+            (ActiveTab::Stacks, _) => nav_up(&mut self.stacks_table, self.stacks.len()),
             (ActiveTab::Apps, _) => match self.app_focus {
                 AppFocus::Apps => {
                     let len = self.filtered_apps_view().len();
@@ -1283,6 +1480,33 @@ impl TuiState {
         self.modal = Modal::Env(Box::new(modal));
     }
 
+    fn open_stack(&mut self) {
+        if self.stacks_table.selected().is_none() && !self.stacks.is_empty() {
+            self.stacks_table.select(Some(0));
+        }
+        let Some(st) = self
+            .stacks_table
+            .selected()
+            .and_then(|i| self.stacks.get(i))
+            .cloned()
+        else {
+            self.status = "Selecciona un stack (↑↓) o agrega uno con a".to_string();
+            return;
+        };
+        self.modal = Modal::Stack(Box::new(StackModal::open(st, StackView::Vars, None)));
+    }
+
+    /// Reabre la ventana de un stack tras un formulario o el editor.
+    fn show_stack(&mut self, store: &Store, name: &str, view: StackView, message: Option<String>) {
+        match store.stack(name) {
+            Ok(st) => self.modal = Modal::Stack(Box::new(StackModal::open(st, view, message))),
+            Err(e) => {
+                self.modal = Modal::None;
+                self.status = format!("{e:#}");
+            }
+        }
+    }
+
     fn open_shell(&mut self, area: Rect) {
         if self.tab != ActiveTab::Apps || self.app_focus != AppFocus::Apps {
             self.status = "Selecciona una app con upstream de contenedor".to_string();
@@ -1338,7 +1562,10 @@ impl TuiState {
         }
         if should_reload {
             let _ = self.reload(store, cfg);
-            self.switch_tab(ActiveTab::Apps);
+            // Un job de stack vuelve a Stacks; los demás (WordPress, variables) a Apps.
+            if self.tab != ActiveTab::Stacks {
+                self.switch_tab(ActiveTab::Apps);
+            }
         }
     }
 
@@ -1648,8 +1875,40 @@ fn handle_main_key(
         KeyCode::Char('4') => state.switch_tab(ActiveTab::Databases),
         KeyCode::Char('5') => state.switch_tab(ActiveTab::Backups),
         KeyCode::Char('6') => state.switch_tab(ActiveTab::Ssh),
+        KeyCode::Char('7') => state.switch_tab(ActiveTab::Stacks),
         KeyCode::Down | KeyCode::Char('j') => state.nav_down(),
         KeyCode::Up | KeyCode::Char('k') => state.nav_up(),
+        KeyCode::Char('a') if state.tab == ActiveTab::Stacks => {
+            state.modal = Modal::Form {
+                title: " Registrar stack de compose (no toca el yml) ",
+                fields: vec![
+                    FormField::req("Nombre", "efact-infra"),
+                    FormField::req("Carpeta", "/opt/stacks/efact"),
+                    FormField::opt("Proyecto", "vacío: el de sus contenedores"),
+                ],
+                focus: 0,
+                kind: FormKind::AddStack,
+                error: None,
+                payload: String::new(),
+            };
+        }
+        KeyCode::Char('d') if state.tab == ActiveTab::Stacks => {
+            if let Some(st) = state
+                .stacks_table
+                .selected()
+                .and_then(|i| state.stacks.get(i))
+            {
+                state.modal = Modal::Confirm {
+                    message: format!(
+                        "Olvidar el stack {}?\nNo toca archivos ni contenedores.",
+                        st.name
+                    ),
+                    kind: ConfirmKind::StackForget,
+                    payload: st.name.clone(),
+                };
+            }
+        }
+        KeyCode::Enter | KeyCode::Char('v') if state.tab == ActiveTab::Stacks => state.open_stack(),
         KeyCode::Char('a') => state.open_add(),
         KeyCode::Char('d') => state.open_delete(),
         KeyCode::Char('e') if state.tab == ActiveTab::Apps || state.tab == ActiveTab::Clients => {
@@ -1713,6 +1972,19 @@ fn handle_form_key(state: &mut TuiState, code: KeyCode, store: &Store, cfg: &Con
                     env.role.as_deref(),
                     None,
                 );
+            } else if let Modal::Form {
+                kind: kind @ (FormKind::StackVar | FormKind::StackSecret),
+                payload,
+                ..
+            } = &state.modal
+            {
+                let view = if matches!(kind, FormKind::StackSecret) {
+                    StackView::Secrets
+                } else {
+                    StackView::Vars
+                };
+                let (name, _) = decode_stack_payload(payload);
+                state.show_stack(store, &name, view, None);
             } else {
                 state.modal = Modal::None;
             }
@@ -1836,6 +2108,14 @@ fn handle_confirm_key(
                     env.role.as_deref(),
                     None,
                 );
+            } else if let Modal::Confirm {
+                kind: ConfirmKind::StackUnset | ConfirmKind::StackApply,
+                payload,
+                ..
+            } = &state.modal
+            {
+                let (name, _) = decode_stack_payload(payload);
+                state.show_stack(store, &name, StackView::Vars, None);
             } else {
                 state.modal = Modal::None;
             }
@@ -2020,6 +2300,59 @@ fn try_submit(state: &mut TuiState, store: &Store, cfg: &Config) -> Result<()> {
                         payload: encode_wp_base(&data[0], &data[1], &data[2], &data[3]),
                     };
                 }
+            }
+        }
+        FormKind::AddStack => {
+            let project = optional_string(&data[2]);
+            match register_stack(store, &data[0], &data[1], project) {
+                Ok(message) => {
+                    state.reload(store, cfg)?;
+                    state.switch_tab(ActiveTab::Stacks);
+                    state.status = message;
+                    if let Some(i) = state.stacks.iter().position(|s| s.name == data[0]) {
+                        state.stacks_table.select(Some(i));
+                    }
+                    state.open_stack();
+                }
+                Err(e) => set_modal_error(&mut state.modal, format!("{e:#}")),
+            }
+        }
+        FormKind::StackVar => {
+            let (name, old_key) = decode_stack_payload(&payload);
+            let result = store.stack(&name).and_then(|st| {
+                let path = stack::env_path(&st);
+                let mut env = stack::load_env(&path)?;
+                if !old_key.is_empty() && old_key != data[0] {
+                    env.unset(&old_key);
+                }
+                env.set(&data[0], &data[1])?;
+                stack::save_env(&path, &env)
+            });
+            match result {
+                Ok(changes) => {
+                    state.show_stack(store, &name, StackView::Vars, Some(saved_message(&changes)))
+                }
+                Err(e) => set_modal_error(&mut state.modal, format!("{e:#}")),
+            }
+        }
+        FormKind::StackSecret => {
+            let (name, secret) = decode_stack_payload(&payload);
+            let result = store.stack(&name).and_then(|st| {
+                if data[1].is_empty() {
+                    color_eyre::eyre::bail!("el secreto no puede quedar vacío");
+                }
+                let model = stack::model(&st)?;
+                stack::write_secret(&model.secret(&secret)?.file, &data[1])
+            });
+            match result {
+                Ok(warnings) => {
+                    let mut message = format!("✓ secreto {secret} guardado — A: aplicar");
+                    if let Some(w) = warnings.first() {
+                        message = format!("{message}   aviso: {w}");
+                    }
+                    state.show_stack(store, &name, StackView::Secrets, Some(message))
+                }
+                Err(e) => set_modal_error(&mut state.modal, format!("{e:#}")),
             }
         }
         FormKind::EnvVar => {
@@ -2344,6 +2677,36 @@ fn try_confirm(state: &mut TuiState, store: &Store, cfg: &Config) -> Result<()> 
                 Some(message),
             );
         }
+        ConfirmKind::StackUnset => {
+            let (name, key) = decode_stack_payload(&payload);
+            let message = store
+                .stack(&name)
+                .and_then(|st| {
+                    let path = stack::env_path(&st);
+                    let mut env = stack::load_env(&path)?;
+                    env.unset(&key);
+                    stack::save_env(&path, &env)
+                })
+                .map(|c| saved_message(&c))
+                .unwrap_or_else(|e| format!("error: {e:#}"));
+            state.show_stack(store, &name, StackView::Vars, Some(message));
+        }
+        ConfirmKind::StackApply => {
+            let (name, _) = decode_stack_payload(&payload);
+            state.modal = spawn_cli_job(
+                vec!["stack".into(), "apply".into(), name.clone(), "--yes".into()],
+                format!(" Aplicando stack {name} "),
+                "✓ Stack aplicado",
+                "✗ docker compose up falló",
+            );
+        }
+        ConfirmKind::StackForget => {
+            store.delete_stack(&payload)?;
+            state.modal = Modal::None;
+            state.reload(store, cfg)?;
+            state.stacks_table.select(None);
+            state.status = format!("✓ stack {payload} olvidado");
+        }
         ConfirmKind::EnvApply => {
             let env = decode_env_payload(&payload);
             state.modal = spawn_cli_job(
@@ -2547,9 +2910,7 @@ fn handle_env_key(state: &mut TuiState, code: KeyCode, store: &Store, cfg: &Conf
                 args.push("--role".into());
                 args.push(role.clone());
             }
-            // El último elemento lleva a qué ventana volver.
-            args.push(env.payload(""));
-            state.editor_request = Some(args);
+            state.editor_request = Some((args, Reopen::Env(env.payload(""))));
         }
         KeyCode::Char('A') => {
             let image = crate::deploy::current_image(store, &env.app.id)
@@ -2574,6 +2935,168 @@ fn handle_env_key(state: &mut TuiState, code: KeyCode, store: &Store, cfg: &Conf
         _ => {}
     }
     Ok(())
+}
+
+fn handle_stack_key(state: &mut TuiState, code: KeyCode, store: &Store) -> Result<()> {
+    let Modal::Stack(st) = &mut state.modal else {
+        return Ok(());
+    };
+    st.message = None;
+    let views = [StackView::Vars, StackView::Secrets, StackView::Services];
+    let idx = views.iter().position(|v| *v == st.view).unwrap_or(0);
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => state.modal = Modal::None,
+        KeyCode::Down | KeyCode::Char('j') => nav_down(&mut st.table, st.rows.len()),
+        KeyCode::Up | KeyCode::Char('k') => nav_up(&mut st.table, st.rows.len()),
+        KeyCode::Tab | KeyCode::Right => {
+            st.view = views[(idx + 1) % views.len()];
+            st.table.select(None);
+            st.rebuild_rows();
+        }
+        KeyCode::BackTab | KeyCode::Left => {
+            st.view = views[(idx + views.len() - 1) % views.len()];
+            st.table.select(None);
+            st.rebuild_rows();
+        }
+        KeyCode::Char('v') => st.reveal = !st.reveal,
+        KeyCode::Char('r') => {
+            st.load();
+            st.message = Some("actualizado".into());
+        }
+        KeyCode::Char('a') if st.view == StackView::Vars => {
+            let payload = st.payload("");
+            state.modal = stack_var_form(" Nueva variable ", "", "", 0, payload);
+        }
+        KeyCode::Char('e') | KeyCode::Enter if st.view == StackView::Vars => {
+            if let Some(row) = st.selected() {
+                let payload = st.payload(&row.key);
+                let value = row.value.clone().unwrap_or_default();
+                let key = row.key.clone();
+                state.modal = stack_var_form(" Editar variable ", &key, &value, 1, payload);
+            }
+        }
+        KeyCode::Char('g') if st.view == StackView::Vars => {
+            if let Some(row) = st.selected() {
+                let payload = st.payload(&row.key);
+                let key = row.key.clone();
+                state.modal = stack_var_form(
+                    " Generar secreto (no se muestra después) ",
+                    &key,
+                    &rand_secret(),
+                    1,
+                    payload,
+                );
+            }
+        }
+        KeyCode::Char('d') if st.view == StackView::Vars => {
+            if let Some(row) = st.selected().filter(|r| r.value.is_some()) {
+                let note = if row.used_by.is_empty() {
+                    String::new()
+                } else {
+                    format!("\nLa usa: {}", row.used_by)
+                };
+                state.modal = Modal::Confirm {
+                    message: format!("Quitar {} del .env de {}?{note}", row.key, st.stack.name),
+                    kind: ConfirmKind::StackUnset,
+                    payload: st.payload(&row.key),
+                };
+            }
+        }
+        KeyCode::Char('e') | KeyCode::Enter | KeyCode::Char('g')
+            if st.view == StackView::Secrets =>
+        {
+            if let Some(row) = st.selected() {
+                let generated = if code == KeyCode::Char('g') {
+                    rand_secret()
+                } else {
+                    String::new()
+                };
+                state.modal = Modal::Form {
+                    title: " Secreto (reemplaza el archivo; se guarda la versión anterior) ",
+                    fields: vec![
+                        FormField::select("Secreto", vec![row.key.clone()]),
+                        FormField::req("Valor nuevo", "se escribe tal cual, sin salto de línea")
+                            .prefill(&generated),
+                    ],
+                    focus: 1,
+                    kind: FormKind::StackSecret,
+                    error: None,
+                    payload: st.payload(&row.key),
+                };
+            }
+        }
+        KeyCode::Char('E') => {
+            state.editor_request = Some((
+                vec![
+                    "stack".into(),
+                    "env".into(),
+                    "edit".into(),
+                    st.stack.name.clone(),
+                ],
+                Reopen::Stack(st.stack.name.clone()),
+            ));
+        }
+        KeyCode::Char('A') => {
+            if st.pending.is_empty() {
+                st.message = Some("nada pendiente: todos los servicios están al día".into());
+                return Ok(());
+            }
+            let plan = stack::plan(&st.stack, &st.pending, false)
+                .unwrap_or_else(|e| vec![format!("no se pudo calcular el plan: {e:#}")]);
+            let mut lines = vec![format!(
+                "Recrear en {}: {}",
+                st.stack.name,
+                st.pending.join(", ")
+            )];
+            lines.extend(plan.into_iter().take(10).map(|l| format!("  {l}")));
+            lines.push("Esos servicios se reinician unos segundos.".into());
+            state.modal = Modal::Confirm {
+                message: lines.join("\n"),
+                kind: ConfirmKind::StackApply,
+                payload: st.payload(""),
+            };
+        }
+        _ => {}
+    }
+    let _ = store;
+    Ok(())
+}
+
+fn stack_var_form(
+    title: &'static str,
+    key: &str,
+    value: &str,
+    focus: usize,
+    payload: String,
+) -> Modal {
+    Modal::Form {
+        title,
+        fields: vec![
+            FormField::req("Clave", "DB_ROOT_PASSWORD").prefill(key),
+            FormField::opt("Valor", "literal; se cita solo si hace falta").prefill(value),
+        ],
+        focus,
+        kind: FormKind::StackVar,
+        error: None,
+        payload,
+    }
+}
+
+/// Registra un stack desde la TUI con las mismas comprobaciones que `stack add`.
+fn register_stack(store: &Store, name: &str, dir: &str, project: Option<String>) -> Result<String> {
+    let dir = fs::canonicalize(dir).map_err(|e| color_eyre::eyre::eyre!("{dir}: {e}"))?;
+    let project = project.unwrap_or_else(|| stack::guess_project(&dir));
+    let added = store.add_stack(name, &dir, &project, None, None)?;
+    if let Err(e) = stack::model(&added) {
+        store.delete_stack(name)?;
+        return Err(e.wrap_err("compose no pudo leer el proyecto; no se registró"));
+    }
+    let containers = stack::container_count(&project);
+    Ok(if containers == 0 {
+        format!("✓ stack {name} registrado — aviso: ningún contenedor usa el proyecto '{project}'")
+    } else {
+        format!("✓ stack {name} registrado (proyecto {project}, {containers} contenedores)")
+    })
 }
 
 fn env_target_for(store: &Store, cfg: &Config, env: &EnvRef) -> Result<envfile::Target> {
@@ -2625,9 +3148,8 @@ fn rand_secret() -> String {
 }
 
 /// Corre `hostingctl <args>` con la terminal real (fuera de la TUI) y devuelve
-/// un resumen para mostrar al volver. El último argumento es solo para la TUI.
+/// un resumen para mostrar al volver.
 fn run_outside_tui(args: &[String]) -> String {
-    let args = &args[..args.len() - 1];
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(e) => return format!("error: {e}"),
@@ -2703,7 +3225,7 @@ fn spawn_cli_job(args: Vec<String>, title: String, ok: &str, fail: &str) -> Moda
             lines: vec![
                 String::new(),
                 match status {
-                    Ok(s) => format!("exit status: {s}"),
+                    Ok(s) => s.to_string(),
                     Err(e) => format!("error: {e}"),
                 },
             ],
@@ -3158,27 +3680,35 @@ pub fn run(store: &Store, cfg: &Config) -> Result<()> {
                         }
                         Modal::Shell(_) => handle_shell_key(&mut state, key),
                         Modal::Env(_) => handle_env_key(&mut state, key.code, store, cfg),
+                        Modal::Stack(_) => handle_stack_key(&mut state, key.code, store),
                     }
                 };
                 if let Err(e) = result {
                     state.status = format!("error: {e}");
                 }
-                if let Some(args) = state.editor_request.take() {
+                if let Some((args, reopen)) = state.editor_request.take() {
                     disable_raw_mode()?;
                     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
                     let outcome = run_outside_tui(&args);
                     enable_raw_mode()?;
                     execute!(terminal.backend_mut(), EnterAlternateScreen)?;
                     terminal.clear()?;
-                    let env = decode_env_payload(&args[args.len() - 1]);
-                    state.show_env(
-                        store,
-                        cfg,
-                        &env.client,
-                        &env.slug,
-                        env.role.as_deref(),
-                        Some(outcome),
-                    );
+                    match reopen {
+                        Reopen::Env(payload) => {
+                            let env = decode_env_payload(&payload);
+                            state.show_env(
+                                store,
+                                cfg,
+                                &env.client,
+                                &env.slug,
+                                env.role.as_deref(),
+                                Some(outcome),
+                            );
+                        }
+                        Reopen::Stack(name) => {
+                            state.show_stack(store, &name, StackView::Vars, Some(outcome))
+                        }
+                    }
                 }
             }
         }
@@ -3211,6 +3741,7 @@ fn draw(frame: &mut Frame, state: &mut TuiState) {
         ActiveTab::Databases => draw_databases(frame, state, chunks[1]),
         ActiveTab::Backups => draw_backups(frame, state, chunks[1]),
         ActiveTab::Ssh => draw_ssh(frame, state, chunks[1]),
+        ActiveTab::Stacks => draw_stacks(frame, state, chunks[1]),
     }
     draw_statusbar(frame, state, chunks[2]);
     draw_modal(frame, &mut state.modal, area);
@@ -3233,6 +3764,7 @@ fn draw_tabs(frame: &mut Frame, state: &TuiState, area: Rect) {
         Line::from("4 Databases"),
         Line::from("5 Backups"),
         Line::from(format!("6 SSH ({})", state.ssh_users.len())),
+        Line::from(format!("7 Stacks ({})", state.stacks.len())),
     ];
     frame.render_widget(
         Tabs::new(titles)
@@ -3279,7 +3811,7 @@ fn draw_statusbar(frame: &mut Frame, state: &TuiState, area: Rect) {
     } else {
         let hint = match state.tab {
             ActiveTab::Clients => {
-                "  1-6: tab   ↑↓: nav   a: add   e: edit   d: delete   /: filtrar   r: refresh   q: quit"
+                "  1-7: tab   ↑↓: nav   a: add   e: edit   d: delete   /: filtrar   r: refresh   q: quit"
             }
             ActiveTab::Apps => match state.app_focus {
                 AppFocus::Apps => {
@@ -3298,9 +3830,12 @@ fn draw_statusbar(frame: &mut Frame, state: &TuiState, area: Rect) {
                 }
             },
             ActiveTab::Backups => {
-                "  1-6: tab   ↑↓: nav   a: nuevo backup   Enter: restaurar   r: refresh   q: quit"
+                "  1-7: tab   ↑↓: nav   a: nuevo backup   Enter: restaurar   r: refresh   q: quit"
             }
-            ActiveTab::Dashboard => "  1-6: tab   r: refresh   q: quit",
+            ActiveTab::Dashboard => "  1-7: tab   r: refresh   q: quit",
+            ActiveTab::Stacks => {
+                "  ↑↓: nav   Enter/v: variables y secretos   a: registrar stack   d: olvidar   r: refresh   q: quit"
+            }
             ActiveTab::Ssh => match state.ssh_focus {
                 SshFocus::Users => {
                     "  Tab: claves   ↑↓: nav   a: add user   e: edit   d: delete   /: filtrar   r: refresh   q: quit"
@@ -4101,6 +4636,7 @@ fn draw_modal(frame: &mut Frame, modal: &mut Modal, area: Rect) {
         Modal::Logs(logs) => draw_logs_modal(frame, logs, area),
         Modal::Shell(shell) => draw_shell_modal(frame, shell, area),
         Modal::Env(env) => draw_env_modal(frame, env, area),
+        Modal::Stack(st) => draw_stack_modal(frame, st, area),
     }
 }
 
@@ -4260,6 +4796,292 @@ fn draw_env_modal(frame: &mut Frame, env: &mut EnvModal, area: Rect) {
         " ←→/Tab: archivo   ↑↓   a: agregar   e: editar   g: generar secreto   d: quitar   v: ver valores   E: $EDITOR   A: aplicar   Esc"
     } else {
         " ↑↓   a: agregar   e: editar   g: generar secreto   d: quitar   v: ver valores   E: $EDITOR   A: aplicar   Esc"
+    };
+    frame.render_widget(
+        Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
+        chunks[5],
+    );
+}
+
+fn draw_stacks(frame: &mut Frame, state: &mut TuiState, area: Rect) {
+    let header = Row::new(vec!["Stack", "Proyecto", "Carpeta"]).style(
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    );
+    let rows: Vec<Row> = state
+        .stacks
+        .iter()
+        .map(|s| {
+            Row::new(vec![
+                Cell::from(s.name.clone()),
+                Cell::from(s.project.clone()),
+                Cell::from(s.dir.display().to_string()).style(Style::default().fg(Color::DarkGray)),
+            ])
+        })
+        .collect();
+    let empty = rows.is_empty();
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(22),
+            Constraint::Percentage(22),
+            Constraint::Percentage(56),
+        ],
+    )
+    .header(header)
+    .block(Block::default().borders(Borders::ALL).title(format!(
+        " Stacks de compose ({}) — .env, placeholders y secretos ",
+        state.stacks.len()
+    )))
+    .row_highlight_style(
+        Style::default()
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    );
+    frame.render_stateful_widget(table, area, &mut state.stacks_table);
+    if empty {
+        let hint = Rect {
+            x: area.x + 2,
+            y: area.y + 2,
+            width: area.width.saturating_sub(4),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new("sin stacks — a: registrar uno (p. ej. /opt/stacks/efact)")
+                .style(Style::default().fg(Color::DarkGray)),
+            hint,
+        );
+    }
+}
+
+fn draw_stack_modal(frame: &mut Frame, st: &mut StackModal, area: Rect) {
+    let popup = centered_rect(94, area.height.saturating_sub(2).max(12), area);
+    frame.render_widget(Clear, popup);
+    let attention = !st.pending.is_empty() || !st.problems.is_empty();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(
+            " Stack · {} ({}) ",
+            st.stack.name, st.stack.project
+        ))
+        .border_style(Style::default().fg(if attention {
+            Color::Yellow
+        } else {
+            Color::Cyan
+        }));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let footer: Vec<Line> = st
+        .problems
+        .iter()
+        .map(|p| {
+            Line::from(Span::styled(
+                format!(" ✗ {p}"),
+                Style::default().fg(Color::Red),
+            ))
+        })
+        .chain(st.warnings.iter().map(|w| {
+            Line::from(Span::styled(
+                format!(" aviso: {w}"),
+                Style::default().fg(Color::Yellow),
+            ))
+        }))
+        .collect();
+    let footer_len = (footer.len() as u16).min(inner.height / 3);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(footer_len),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let missing = st
+        .model
+        .as_ref()
+        .map(|m| m.missing(&st.env).len())
+        .unwrap_or(0);
+    let labels = [
+        (
+            StackView::Vars,
+            if missing > 0 {
+                format!("Variables ({} · faltan {missing})", st.env.vars().len())
+            } else {
+                format!("Variables ({})", st.env.vars().len())
+            },
+        ),
+        (
+            StackView::Secrets,
+            format!(
+                "Secretos ({})",
+                st.model.as_ref().map(|m| m.secrets.len()).unwrap_or(0)
+            ),
+        ),
+        (
+            StackView::Services,
+            if st.pending.is_empty() {
+                format!("Servicios ({})", st.services.len())
+            } else {
+                format!("Servicios ({} sin aplicar)", st.pending.len())
+            },
+        ),
+    ];
+    let mut tabs: Vec<Span> = Vec::new();
+    for (view, label) in labels {
+        let style = if view == st.view {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        tabs.push(Span::styled(format!(" {label} "), style));
+        tabs.push(Span::raw(" "));
+    }
+    frame.render_widget(Paragraph::new(Line::from(tabs)), chunks[0]);
+    let path = match st.view {
+        StackView::Vars => stack::env_path(&st.stack).display().to_string(),
+        _ => stack::compose_file(&st.stack)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+    };
+    frame.render_widget(
+        Paragraph::new(format!(" {path}")).style(Style::default().fg(Color::DarkGray)),
+        chunks[1],
+    );
+
+    if st.view == StackView::Services {
+        let lines: Vec<Line> = st
+            .services
+            .iter()
+            .map(|(ok, line)| {
+                Line::from(Span::styled(
+                    format!(" {} {line}", if *ok { "✓" } else { "!" }),
+                    Style::default().fg(if *ok { Color::Green } else { Color::Yellow }),
+                ))
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), chunks[2]);
+    } else {
+        let key_width = st
+            .rows
+            .iter()
+            .map(|r| r.key.len())
+            .max()
+            .unwrap_or(5)
+            .clamp(5, 36) as u16;
+        let secrets_view = st.view == StackView::Secrets;
+        let rows: Vec<Row> = st
+            .rows
+            .iter()
+            .map(|r| {
+                let shown = match &r.value {
+                    None => String::new(),
+                    Some(v) if st.reveal => v.clone(),
+                    Some(v) if secrets_view => format!("•••••• ({} car.)", v.chars().count()),
+                    Some(v) => envfile::masked(&r.key, v),
+                };
+                let secret = secrets_view
+                    || r.value
+                        .as_deref()
+                        .is_some_and(|v| envfile::is_secret(&r.key, v));
+                let note_color = if r.note.starts_with("FALTA") || r.note.starts_with("falta") {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                };
+                Row::new(vec![
+                    Cell::from(r.key.clone()).style(Style::default().fg(Color::White)),
+                    Cell::from(shown).style(Style::default().fg(if secret {
+                        Color::Magenta
+                    } else {
+                        Color::Gray
+                    })),
+                    Cell::from(r.used_by.clone()).style(Style::default().fg(Color::Cyan)),
+                    Cell::from(r.note).style(Style::default().fg(note_color)),
+                ])
+            })
+            .collect();
+        let empty = rows.is_empty();
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Length(key_width + 2),
+                Constraint::Min(16),
+                Constraint::Percentage(28),
+                Constraint::Length(26),
+            ],
+        )
+        .header(
+            Row::new(vec![
+                if secrets_view { "Secreto" } else { "Clave" },
+                if st.reveal {
+                    "Valor (visible)"
+                } else {
+                    "Valor"
+                },
+                if secrets_view { "Lo montan" } else { "La usa" },
+                "",
+            ])
+            .style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        )
+        .row_highlight_style(
+            Style::default()
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+        frame.render_stateful_widget(table, chunks[2], &mut st.table);
+        if empty {
+            let hint = Rect {
+                y: chunks[2].y + 1,
+                height: 1,
+                ..chunks[2]
+            };
+            let text = if secrets_view {
+                "  el yml no declara secretos de archivo (secrets: <nombre>: file: ./ruta)"
+            } else {
+                "  sin variables — a: agregar   E: abrir en editor"
+            };
+            frame.render_widget(
+                Paragraph::new(text).style(Style::default().fg(Color::DarkGray)),
+                hint,
+            );
+        }
+    }
+    frame.render_widget(Paragraph::new(footer), chunks[3]);
+    if let Some(message) = &st.message {
+        let color = if message.starts_with("error") {
+            Color::Red
+        } else {
+            Color::Green
+        };
+        frame.render_widget(
+            Paragraph::new(format!(" {message}")).style(Style::default().fg(color)),
+            chunks[4],
+        );
+    }
+    let hint = match st.view {
+        StackView::Vars => {
+            " ←→/Tab: vista   ↑↓   a: agregar   e: editar   g: generar   d: quitar   v: ver valores   E: $EDITOR   A: aplicar   r   Esc"
+        }
+        StackView::Secrets => {
+            " ←→/Tab: vista   ↑↓   e: escribir   g: generar   v: ver valores   A: aplicar   r   Esc"
+        }
+        StackView::Services => {
+            " ←→/Tab: vista   A: aplicar (recrea los pendientes)   r: actualizar   Esc"
+        }
     };
     frame.render_widget(
         Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
@@ -4764,6 +5586,82 @@ mod tests {
         let screen = render(&mut modal);
         assert!(screen.contains("supersecreto"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stack_window_lists_vars_with_users_and_missing_without_secrets() {
+        let env = stack::DotEnv::parse("DB_ROOT_PASSWORD=r00tpw\nDB_NAME=efact\nOLD=1\n").unwrap();
+        let config = serde_json::json!({
+            "services": {
+                "db": {"environment": {
+                    "ROOT": "${DB_ROOT_PASSWORD:?x}",
+                    "NAME": "${DB_NAME}",
+                    "HOST": "${DB_HOST:?y}"
+                }},
+                "redis": {"command": "redis-server --requirepass ${REDIS_PASSWORD}"}
+            }
+        });
+        let model = stack::Model::from_json(&config, std::path::Path::new("/s/.env"));
+        let rows = stack_var_rows(&env, Some(&model));
+        let summary: Vec<(String, bool, String, &str)> = rows
+            .iter()
+            .map(|r| (r.key.clone(), r.value.is_some(), r.used_by.clone(), r.note))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("DB_ROOT_PASSWORD".into(), true, "db".into(), ""),
+                ("DB_NAME".into(), true, "db".into(), ""),
+                ("OLD".into(), true, "".into(), "sin uso"),
+                (
+                    "DB_HOST".into(),
+                    false,
+                    "db".into(),
+                    "FALTA: compose no arranca"
+                ),
+                (
+                    "REDIS_PASSWORD".into(),
+                    false,
+                    "redis".into(),
+                    "falta: queda vacía"
+                ),
+            ]
+        );
+
+        let mut modal = StackModal {
+            stack: Stack {
+                id: "id".into(),
+                name: "efact".into(),
+                dir: "/nonexistent".into(),
+                project: "efact".into(),
+                compose_file: Some("/nonexistent/compose.yml".into()),
+                env_file: None,
+                created_at: chrono::Utc::now(),
+            },
+            view: StackView::Vars,
+            rows,
+            services: vec![(false, "db: sin aplicar → ~ ROOT".into())],
+            pending: vec!["db".into()],
+            problems: Vec::new(),
+            warnings: Vec::new(),
+            model: Some(model),
+            env,
+            table: TableState::default(),
+            reveal: false,
+            message: None,
+        };
+        let backend = ratatui::backend::TestBackend::new(150, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_stack_modal(f, &mut modal, f.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let screen: String = buffer.content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("DB_HOST"));
+        assert!(screen.contains("FALTA: compose no arranca"));
+        assert!(screen.contains("Servicios (1 sin aplicar)"));
+        assert!(screen.contains("faltan 2"));
+        assert!(!screen.contains("r00tpw"));
     }
 
     #[test]

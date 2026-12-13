@@ -266,7 +266,7 @@ impl Diff {
     }
 }
 
-fn diff_maps(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Diff {
+pub(crate) fn diff_maps(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Diff {
     let mut diff = Diff::default();
     for (key, value) in new {
         match old.get(key) {
@@ -314,7 +314,7 @@ fn pending(image_env: &[String], files: &[EnvFile], container_env: &[String]) ->
     diff_maps(&actual, &expected)
 }
 
-fn env_map(env: &[String]) -> BTreeMap<String, String> {
+pub(crate) fn env_map(env: &[String]) -> BTreeMap<String, String> {
     env.iter()
         .map(|kv| match kv.split_once('=') {
             Some((k, v)) => (k.to_string(), v.to_string()),
@@ -485,16 +485,30 @@ pub fn load(path: &Path) -> Result<EnvFile> {
 pub fn save(path: &Path, file: &EnvFile) -> Result<Diff> {
     let previous = load(path)?;
     let changes = diff(&previous, file);
+    replace_file(path, &file.render(), 0o600)?;
+    Ok(changes)
+}
+
+/// Reemplazo atómico que deja la versión anterior en `.history/` (0600). Un
+/// archivo nuevo se crea con `new_mode`; uno existente conserva sus permisos. Si
+/// la carpeta no existe se crea con 0700.
+pub(crate) fn replace_file(path: &Path, contents: &str, new_mode: u32) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| eyre!("ruta sin carpeta: {}", path.display()))?;
     create_private_dir(dir)?;
+    let mut mode = new_mode;
     if path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            mode = fs::metadata(path)?.permissions().mode() & 0o777;
+        }
         let history = dir.join(HISTORY_DIR);
         create_private_dir(&history)?;
         let stamp = Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
         let backup = history.join(format!("{}.{stamp}", file_name(path)?));
-        write_private(&backup, &fs::read_to_string(path)?)?;
+        write_with_mode(&backup, &fs::read(path)?, 0o600)?;
         prune_history(&history, &file_name(path)?)?;
     }
     let tmp = dir.join(format!(
@@ -502,11 +516,11 @@ pub fn save(path: &Path, file: &EnvFile) -> Result<Diff> {
         file_name(path)?,
         uuid::Uuid::new_v4()
     ));
-    write_private(&tmp, &file.render())?;
+    write_with_mode(&tmp, contents.as_bytes(), mode)?;
     fs::rename(&tmp, path).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })?;
-    Ok(changes)
+    Ok(())
 }
 
 /// Versiones anteriores de un archivo, de la más reciente a la más antigua.
@@ -551,7 +565,7 @@ fn file_name(path: &Path) -> Result<String> {
         .to_string())
 }
 
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     if dir.exists() {
         return Ok(());
     }
@@ -565,18 +579,30 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 }
 
 fn write_private(path: &Path, contents: &str) -> Result<()> {
+    write_with_mode(path, contents.as_bytes(), 0o600)
+}
+
+fn write_with_mode(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(mode);
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     let mut file = options
         .open(path)
         .wrap_err_with(|| format!("no se pudo escribir {}", path.display()))?;
-    file.write_all(contents.as_bytes())?;
+    file.write_all(contents)?;
     file.sync_all()?;
+    // umask pudo quitar bits al crear: dejar exactamente los pedidos.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
     Ok(())
 }
 
@@ -594,28 +620,41 @@ pub enum Sync {
     Unknown(String),
 }
 
-pub fn container_sync(container: &str, files: &[PathBuf]) -> Sync {
-    let inspect = Command::new("docker")
+/// Lo que importa de un contenedor para saber si tiene su configuración al día.
+pub(crate) struct ContainerInfo {
+    pub env: Vec<String>,
+    pub image_env: Vec<String>,
+    pub started_at: Option<chrono::DateTime<Utc>>,
+}
+
+/// `Ok(None)` si el contenedor no existe.
+pub(crate) fn container_info(container: &str) -> Result<Option<ContainerInfo>> {
+    let out = Command::new("docker")
         .args([
             "inspect",
             "--format",
-            "{{json .Config.Env}}\n{{.Image}}",
+            "{{json .Config.Env}}\n{{.Image}}\n{{.State.StartedAt}}",
             container,
         ])
         .stderr(Stdio::null())
-        .output();
-    let out = match inspect {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).to_string(),
-        Ok(_) => return Sync::Missing,
-        Err(err) => return Sync::Unknown(format!("docker: {err}")),
-    };
-    let mut lines = out.lines();
-    let container_env: Vec<String> = match lines.next().map(serde_json::from_str) {
-        Some(Ok(env)) => env,
-        _ => return Sync::Unknown("docker inspect devolvió algo inesperado".to_string()),
-    };
+        .output()
+        .wrap_err("docker inspect")?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut lines = text.lines();
+    let env: Vec<String> = lines
+        .next()
+        .and_then(|l| serde_json::from_str::<Option<Vec<String>>>(l).ok())
+        .ok_or_else(|| eyre!("docker inspect devolvió algo inesperado"))?
+        .unwrap_or_default();
     let image = lines.next().unwrap_or_default().trim().to_string();
-    let image_env: Vec<String> = Command::new("docker")
+    let started_at = lines
+        .next()
+        .and_then(|l| chrono::DateTime::parse_from_rfc3339(l.trim()).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let image_env = Command::new("docker")
         .args([
             "image",
             "inspect",
@@ -630,6 +669,19 @@ pub fn container_sync(container: &str, files: &[PathBuf]) -> Sync {
         .and_then(|o| serde_json::from_slice::<Option<Vec<String>>>(&o.stdout).ok())
         .flatten()
         .unwrap_or_default();
+    Ok(Some(ContainerInfo {
+        env,
+        image_env,
+        started_at,
+    }))
+}
+
+pub fn container_sync(container: &str, files: &[PathBuf]) -> Sync {
+    let (container_env, image_env) = match container_info(container) {
+        Ok(Some(info)) => (info.env, info.image_env),
+        Ok(None) => return Sync::Missing,
+        Err(err) => return Sync::Unknown(format!("{err:#}")),
+    };
     let mut parsed = Vec::new();
     for path in files.iter().filter(|p| p.exists()) {
         match load(path) {
@@ -779,6 +831,28 @@ fn read_secret(prompt: &str) -> Result<String> {
 /// Abre el archivo en `$VISUAL`/`$EDITOR` (o nano/vi) sobre una copia privada
 /// junto al original, valida y guarda. `None` si no hubo cambios o se canceló.
 pub fn edit_interactive(path: &Path) -> Result<Option<(EnvFile, Diff)>> {
+    let previous = load(path)?;
+    let header = "# CLAVE=valor, una por línea. Sin comillas: Docker pasa el valor tal cual.\n";
+    let Some(text) = edit_text(path, header, 0o600, &|text| {
+        EnvFile::parse(text).map(|_| ())
+    })?
+    else {
+        return Ok(None);
+    };
+    let file = EnvFile::parse(&text)?;
+    let changes = diff(&previous, &file);
+    Ok(Some((file, changes)))
+}
+
+/// Abre `path` en `$VISUAL`/`$EDITOR` (o nano/vi) sobre una copia privada junto
+/// al original, valida con `validate` y guarda con [`replace_file`]. Devuelve el
+/// texto guardado, o `None` si no hubo cambios o se canceló.
+pub(crate) fn edit_text(
+    path: &Path,
+    header_if_new: &str,
+    new_mode: u32,
+    validate: &dyn Fn(&str) -> Result<()>,
+) -> Result<Option<String>> {
     let original = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
@@ -794,22 +868,22 @@ pub fn edit_interactive(path: &Path) -> Result<Option<(EnvFile, Diff)>> {
         uuid::Uuid::new_v4()
     ));
     let initial = if original.is_empty() {
-        "# CLAVE=valor, una por línea. Sin comillas: Docker pasa el valor tal cual.\n".to_string()
+        header_if_new.to_string()
     } else {
         original.clone()
     };
     write_private(&tmp, &initial)?;
-    let outcome = (|| -> Result<Option<(EnvFile, Diff)>> {
+    let outcome = (|| -> Result<Option<String>> {
         loop {
             run_editor(&tmp)?;
             let text = fs::read_to_string(&tmp)?;
             if text == initial {
                 return Ok(None);
             }
-            match EnvFile::parse(&text) {
-                Ok(file) => {
-                    let changes = save(path, &file)?;
-                    return Ok(Some((file, changes)));
+            match validate(&text) {
+                Ok(()) => {
+                    replace_file(path, &text, new_mode)?;
+                    return Ok(Some(text));
                 }
                 Err(err) => {
                     eprintln!("error: {err:#}");
