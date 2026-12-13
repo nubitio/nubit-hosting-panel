@@ -2638,6 +2638,9 @@ fn run_stack(store: &Store, command: StackSubcommand) -> Result<()> {
             for line in stack::plan(&st, &services, all)? {
                 println!("  {line}");
             }
+            for warning in stack::database_warnings(&st).unwrap_or_default() {
+                println!("aviso: {warning}");
+            }
             if dry_run {
                 return Ok(());
             }
