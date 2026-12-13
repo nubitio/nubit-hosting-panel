@@ -6,6 +6,7 @@ mod db;
 mod deploy;
 mod docker;
 mod doctor;
+mod envfile;
 mod export;
 mod mssql;
 mod schedule;
@@ -60,6 +61,8 @@ enum Command {
     Wp(WpCommand),
     /// Deploys blue/green de apps en contenedores, historial, rollback y claves de CI
     Deploy(DeployCommand),
+    /// Variables de entorno y secretos de las apps desplegadas (como el editor de Portainer)
+    Env(EnvCommand),
     /// Entrada para claves de deploy SSH (comando forzado en authorized_keys)
     #[command(hide = true)]
     DeploySsh {
@@ -94,6 +97,111 @@ enum Command {
         dry_run: bool,
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Args)]
+struct EnvCommand {
+    #[command(subcommand)]
+    command: EnvSubcommand,
+}
+
+/// Archivo de la app (por defecto) o de uno de sus roles.
+#[derive(Args)]
+struct EnvScope {
+    client: String,
+    slug: String,
+    /// Archivo de un rol (`<app>.<rol>.env`) en vez del de la app
+    #[arg(long)]
+    role: Option<String>,
+}
+
+#[derive(Args)]
+struct EnvApply {
+    /// Redesplegar la imagen actual para que los contenedores tomen los cambios
+    #[arg(long)]
+    apply: bool,
+    /// Con --apply: no correr las tareas (migraciones)
+    #[arg(long, requires = "apply")]
+    skip_tasks: bool,
+}
+
+#[derive(Subcommand)]
+enum EnvSubcommand {
+    /// Listar variables; los secretos salen ocultos salvo con --reveal
+    List {
+        #[command(flatten)]
+        scope: EnvScope,
+        /// Mostrar los valores secretos
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// Imprimir el valor de una variable (revela secretos)
+    Get {
+        #[command(flatten)]
+        scope: EnvScope,
+        key: String,
+    },
+    /// Crear o cambiar variables: `CLAVE=valor`, o `CLAVE` sola para escribir el valor oculto
+    Set {
+        #[command(flatten)]
+        scope: EnvScope,
+        #[arg(required = true)]
+        vars: Vec<String>,
+        /// Generar un secreto aleatorio (alfanumérico) para cada `CLAVE`; no se muestra
+        #[arg(long, value_name = "LARGO", num_args = 0..=1, default_missing_value = "48")]
+        generate: Option<usize>,
+        #[command(flatten)]
+        apply: EnvApply,
+    },
+    /// Quitar variables
+    Unset {
+        #[command(flatten)]
+        scope: EnvScope,
+        #[arg(required = true)]
+        keys: Vec<String>,
+        #[command(flatten)]
+        apply: EnvApply,
+    },
+    /// Abrir el archivo en $EDITOR, validarlo y guardarlo
+    Edit {
+        #[command(flatten)]
+        scope: EnvScope,
+        #[command(flatten)]
+        apply: EnvApply,
+    },
+    /// Importar un archivo .env (o `-` para stdin): agrega/actualiza, o reemplaza todo con --replace
+    Import {
+        #[command(flatten)]
+        scope: EnvScope,
+        file: PathBuf,
+        #[arg(long)]
+        replace: bool,
+        #[command(flatten)]
+        apply: EnvApply,
+    },
+    /// Qué contenedores tienen cambios sin aplicar
+    Status { client: String, slug: String },
+    /// Redesplegar la imagen actual (blue/green) para aplicar las variables
+    Apply {
+        client: String,
+        slug: String,
+        #[arg(long)]
+        skip_tasks: bool,
+    },
+    /// Versiones anteriores del archivo
+    History {
+        #[command(flatten)]
+        scope: EnvScope,
+    },
+    /// Volver a una versión anterior (la actual queda en el historial)
+    Restore {
+        #[command(flatten)]
+        scope: EnvScope,
+        /// Fecha de la versión, como la muestra `env history`
+        version: String,
+        #[command(flatten)]
+        apply: EnvApply,
     },
 }
 
@@ -1454,6 +1562,7 @@ fn main() -> Result<()> {
                 println!("✓ timer desinstalado");
             }
         },
+        Command::Env(cmd) => run_env(&cfg, &store, cmd.command)?,
         Command::DeploySsh { key } => deploy::serve_ssh(&cfg, &store, &key)?,
         Command::Deploy(cmd) => match cmd.command {
             DeploySubcommand::Setup {
@@ -2101,6 +2210,164 @@ fn generate_password() -> String {
 
 fn print_secret(password: &str) {
     println!("password (mostrar una sola vez): {}", password);
+}
+
+fn run_env(cfg: &Config, store: &Store, command: EnvSubcommand) -> Result<()> {
+    let open = |scope: &EnvScope| -> Result<(HostingApp, envfile::Target)> {
+        let app = find_app(store, &scope.client, &scope.slug)?;
+        let target = envfile::target(cfg, store, &app, scope.role.as_deref())?;
+        Ok((app, target))
+    };
+    let finish = |app: &HostingApp,
+                  target: &envfile::Target,
+                  file: &envfile::EnvFile,
+                  changes: &envfile::Diff,
+                  apply: &EnvApply|
+     -> Result<()> {
+        envfile::report_saved(app, target, changes, file);
+        if apply.apply && !changes.is_empty() {
+            env_apply(cfg, store, app, apply.skip_tasks)?;
+        }
+        Ok(())
+    };
+    match command {
+        EnvSubcommand::List { scope, reveal } => {
+            let (_, target) = open(&scope)?;
+            envfile::print_list(&target, reveal)?;
+        }
+        EnvSubcommand::Get { scope, key } => {
+            let (_, target) = open(&scope)?;
+            let file = envfile::load(&target.path)?;
+            match file.get(&key) {
+                Some(value) => println!("{value}"),
+                None => bail!("{key} no está en {}", target.path.display()),
+            }
+        }
+        EnvSubcommand::Set {
+            scope,
+            vars,
+            generate,
+            apply,
+        } => {
+            let (app, target) = open(&scope)?;
+            let mut file = envfile::load(&target.path)?;
+            for arg in &vars {
+                let (key, value) = match generate {
+                    Some(len) => {
+                        if arg.contains('=') {
+                            bail!("con --generate pasa solo nombres, no `CLAVE=valor`");
+                        }
+                        if !(16..=256).contains(&len) {
+                            bail!("--generate: largo entre 16 y 256");
+                        }
+                        (
+                            arg.clone(),
+                            Alphanumeric.sample_string(&mut rand::rng(), len),
+                        )
+                    }
+                    None => envfile::parse_assignment(arg)?,
+                };
+                file.set(&key, &value)?;
+            }
+            let changes = envfile::save(&target.path, &file)?;
+            finish(&app, &target, &file, &changes, &apply)?;
+        }
+        EnvSubcommand::Unset { scope, keys, apply } => {
+            let (app, target) = open(&scope)?;
+            let mut file = envfile::load(&target.path)?;
+            for key in &keys {
+                if !file.unset(key) {
+                    eprintln!("aviso: {key} no estaba");
+                }
+            }
+            let changes = envfile::save(&target.path, &file)?;
+            finish(&app, &target, &file, &changes, &apply)?;
+        }
+        EnvSubcommand::Edit { scope, apply } => {
+            let (app, target) = open(&scope)?;
+            match envfile::edit_interactive(&target.path)? {
+                Some((file, changes)) => finish(&app, &target, &file, &changes, &apply)?,
+                None => println!("sin cambios"),
+            }
+        }
+        EnvSubcommand::Import {
+            scope,
+            file: source,
+            replace,
+            apply,
+        } => {
+            let (app, target) = open(&scope)?;
+            let text = if source.as_os_str() == "-" {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+                text
+            } else {
+                std::fs::read_to_string(&source)?
+            };
+            let incoming = envfile::EnvFile::parse(&text)?;
+            let current = envfile::load(&target.path)?;
+            let file = envfile::merge(&current, &incoming, replace)?;
+            let changes = envfile::save(&target.path, &file)?;
+            finish(&app, &target, &file, &changes, &apply)?;
+        }
+        EnvSubcommand::Status { client, slug } => {
+            let app = find_app(store, &client, &slug)?;
+            envfile::print_status(cfg, store, &app)?;
+        }
+        EnvSubcommand::Apply {
+            client,
+            slug,
+            skip_tasks,
+        } => {
+            let app = find_app(store, &client, &slug)?;
+            envfile::targets(cfg, store, &app)?;
+            env_apply(cfg, store, &app, skip_tasks)?;
+        }
+        EnvSubcommand::History { scope } => {
+            let (_, target) = open(&scope)?;
+            let versions = envfile::history(&target.path)?;
+            if versions.is_empty() {
+                println!("sin versiones anteriores de {}", target.path.display());
+            }
+            let current = envfile::load(&target.path)?;
+            if !versions.is_empty() {
+                println!("versión               qué cambia si la restauras");
+            }
+            for (stamp, path) in versions {
+                let old = envfile::load(&path)?;
+                // Qué cambiaría al restaurarla, solo con nombres.
+                println!("{stamp}  {}", envfile::diff(&current, &old).summary());
+            }
+        }
+        EnvSubcommand::Restore {
+            scope,
+            version,
+            apply,
+        } => {
+            let (app, target) = open(&scope)?;
+            let (_, path) = envfile::history(&target.path)?
+                .into_iter()
+                .find(|(stamp, _)| *stamp == version)
+                .ok_or_else(|| {
+                    color_eyre::eyre::eyre!(
+                        "no hay versión {version} (ver `hostingctl env history`)"
+                    )
+                })?;
+            let file = envfile::load(&path)?;
+            let changes = envfile::save(&target.path, &file)?;
+            finish(&app, &target, &file, &changes, &apply)?;
+        }
+    }
+    Ok(())
+}
+
+fn env_apply(cfg: &Config, store: &Store, app: &HostingApp, skip_tasks: bool) -> Result<()> {
+    let opts = deploy::Options {
+        actor: format!("{} (env)", local_actor()),
+        registry: None,
+        skip_tasks,
+    };
+    deploy::redeploy(cfg, store, &app.id, &opts)
 }
 
 fn local_actor() -> String {

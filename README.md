@@ -21,6 +21,7 @@
 - MariaDB/MySQL: crear databases, crear usuarios, grants, provision, reset password, backup y restore local.
 - WordPress (`wp provision`) con límites: el contenedor tiene `mem_limit: 768m` y Apache prefork como máximo 20 procesos (`apache-mpm.conf` en la carpeta del sitio). Sin ellos, un escáner de vulnerabilidades levanta 150 procesos por sitio y deja al servidor sin memoria. Caddy corta antes de PHP las rutas que buscan esos escáneres (`/.env*`, `/env.*`, `/wp-config*`, respaldos `.bak`, `.bkp`, `.old`, `.orig`, `.swp`, `~`, dumps y comprimidos).
 - `status` y `doctor` para diagnóstico del VPS.
+- Variables de entorno y secretos de cada app (`env` y la TUI), con secretos ocultos, historial y aviso de cambios sin aplicar.
 - Deploys blue/green sin downtime desde CI (`deploy`), con historial, rollback y claves SSH limitadas por app.
 - Agente de nubit-control (`agent`): recibe y aplica comandos de hosting con el contrato de nubit-agent.
 - Auto-update con timer de systemd (`auto-update enable`), que no interrumpe deploys y vuelve a la versión anterior si la nueva no arranca.
@@ -304,6 +305,33 @@ hostingctl deploy key-delete gha-vinka --yes
 Tras cada deploy exitoso se borran las imágenes que la app desplegó antes, salvo las de los últimos 3 deploys exitosos (`deploy_keep_images` en la config) y cualquiera que use un contenedor del servidor. Imágenes que no llegaron por un deploy no se tocan.
 
 El rollback usa la copia local de la imagen si el registro pide credenciales; con un digest no necesita el registro. Ojo: un rollback restaura el código, no los datos. Si la versión nueva migró la base, usa el backup de `--backup-db` o escribe migraciones compatibles con la versión anterior.
+
+### Variables de entorno y secretos
+
+Reemplaza el editor de variables de Portainer. Cada app desplegada tiene su archivo (`/opt/hosting/env/<cliente>/<app>.env`) y uno por rol (`<app>.<rol>.env`). Docker los lee solo al crear un contenedor, así que un cambio guardado no llega a la app hasta el siguiente deploy: `env apply` (o `--apply`) redespliega la imagen actual en blue/green, sin cortar el tráfico.
+
+```sh
+hostingctl env list nubit efact                    # secretos ocultos; --reveal para verlos
+hostingctl env set nubit efact APP_ENV=prod MAILER_DSN   # MAILER_DSN sin '=': pide el valor oculto (o lo lee de stdin)
+hostingctl env set nubit efact APP_SECRET --generate     # secreto aleatorio que no se muestra
+hostingctl env set nubit efact --role migrate DB_OWNER_PASSWORD
+hostingctl env unset nubit efact OLD_FLAG
+hostingctl env edit nubit efact                    # $VISUAL/$EDITOR (o nano/vi), valida antes de guardar
+hostingctl env import nubit efact stack.env        # agrega/actualiza; --replace deja el archivo igual al importado
+hostingctl env status nubit efact                  # qué contenedor tiene cambios sin aplicar
+hostingctl env apply nubit efact                   # redeploy de la imagen actual; --skip-tasks sin migraciones
+hostingctl env history nubit efact                 # versiones anteriores (se guardan 20)
+hostingctl env restore nubit efact 20261213T144051.198Z
+hostingctl env get nubit efact APP_SECRET          # imprime el valor
+```
+
+En la TUI: pestaña Apps → `v`. Muestra el archivo de la app y el de cada rol (`←→`/`Tab`), con `a` agregar, `e` editar, `g` generar secreto, `d` quitar, `v` ver valores, `E` abrir en `$EDITOR` y `A` aplicar. Abajo dice, por contenedor, si está al día o qué variables le faltan.
+
+- Formato de `docker --env-file`, no de compose: `CLAVE=valor` tal cual, sin comillas ni escapes, una por línea. Un valor entre comillas llega con las comillas (se avisa). No hay valores de varias líneas.
+- Se conservan comentarios y orden. Cada guardado es atómico, con permisos `0600`, y deja la versión anterior en `.history/`.
+- Se ocultan los nombres que parecen secretos (`SECRET`, `PASS`, `TOKEN`, `KEY`, `DSN`, `AUTH`…) y, en una URL, solo la contraseña (`mysql://efact:••••@db/efact`).
+- "Sin aplicar" compara el entorno del contenedor con el de la imagen más los archivos; las tareas (`--kind task`) no tienen contenedor y toman las variables en cada deploy.
+- Para un agente (p. ej. Claude por SSH): `list`, `status`, `set --generate`, `unset`, `history` y `apply` nunca imprimen un secreto, y los resúmenes solo dan nombres. `get`, `--reveal` y `edit` sí los muestran. Los secretos que vienen de fuera los escribe una persona con `env set … CLAVE` (prompt oculto). Esto es una convención: quien tenga root por SSH puede leer el archivo.
 
 ## Agente de nubit-control
 

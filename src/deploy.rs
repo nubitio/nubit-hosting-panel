@@ -144,6 +144,27 @@ pub fn rollback(cfg: &Config, store: &Store, app_id: &str, opts: &Options) -> Re
     run(cfg, store, app_id, &previous, opts)
 }
 
+/// Imagen del último deploy exitoso: la que sirve la app hoy.
+pub fn current_image(store: &Store, app_id: &str) -> Result<String> {
+    let target = load_target(store, app_id)?;
+    store
+        .list_deploys(app_id, 100)?
+        .into_iter()
+        .find(|d| {
+            d.status == "succeeded" && validate_image_ref(&target.image, &d.image_ref).is_ok()
+        })
+        .map(|d| d.image_ref)
+        .ok_or_else(|| eyre!("la app no tiene un deploy exitoso que repetir"))
+}
+
+/// Vuelve a desplegar la imagen actual, p. ej. para que los contenedores tomen
+/// variables de entorno nuevas (Docker las lee solo al crear el contenedor).
+pub fn redeploy(cfg: &Config, store: &Store, app_id: &str, opts: &Options) -> Result<()> {
+    let image = current_image(store, app_id)?;
+    println!("redeploy de {image} para aplicar las variables");
+    run(cfg, store, app_id, &image, opts)
+}
+
 /// Solo cuenta deploys de la imagen configurada hoy: si el repositorio cambió,
 /// los anteriores ya no son un rollback válido.
 fn rollback_candidate(history: &[crate::store::Deploy], image: &str) -> Option<String> {
@@ -522,7 +543,7 @@ fn plan_containers(app: &App, active: Option<String>) -> Plan {
     }
 }
 
-fn env_file(cfg: &Config, app: &App) -> PathBuf {
+pub fn app_env_file(cfg: &Config, app: &App) -> PathBuf {
     cfg.deploy_env_dir
         .join(&app.client_slug)
         .join(format!("{}.env", app.slug))
@@ -536,10 +557,10 @@ pub fn role_env_file(cfg: &Config, app: &App, role: &str) -> PathBuf {
         .join(format!("{}.{role}.env", app.slug))
 }
 
-fn role_env_files(cfg: &Config, app: &App, role: &DeployRole) -> Vec<PathBuf> {
+pub fn role_env_files(cfg: &Config, app: &App, role: &DeployRole) -> Vec<PathBuf> {
     let own = role_env_file(cfg, app, &role.name);
     if role.app_env {
-        vec![env_file(cfg, app), own]
+        vec![app_env_file(cfg, app), own]
     } else {
         vec![own]
     }
@@ -603,7 +624,7 @@ fn run_args(
         name,
         target.memory.as_deref(),
         target.cpus.as_deref(),
-        &[env_file(cfg, app)],
+        &[app_env_file(cfg, app)],
         &target.volumes,
     ));
     args.extend(["--restart".into(), "unless-stopped".into()]);
