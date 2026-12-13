@@ -303,7 +303,7 @@ hostingctl deploy key-list
 hostingctl deploy key-delete gha-vinka --yes
 ```
 
-Tras cada deploy exitoso se borran las imágenes que la app desplegó antes, salvo las de los últimos 3 deploys exitosos (`deploy_keep_images` en la config) y cualquiera que use un contenedor del servidor. Imágenes que no llegaron por un deploy no se tocan.
+Tras cada deploy exitoso se borran las imágenes que la app desplegó antes, salvo las de los últimos 3 deploys exitosos de **cualquier** app (`deploy_keep_images` en la config; dev y prod pueden compartir repositorio) y cualquiera que use un contenedor del servidor. Las que no llegaron por un deploy las limpia `hostingctl image prune` (abajo).
 
 El rollback usa la copia local de la imagen si el registro pide credenciales; con un digest no necesita el registro. Ojo: un rollback restaura el código, no los datos. Si la versión nueva migró la base, usa el backup de `--backup-db` o escribe migraciones compatibles con la versión anterior.
 
@@ -495,6 +495,21 @@ Cada archivo de la release se publica con su firma Ed25519 (`<archivo>.tar.gz.si
   generar otra, publicar un binario que la acepte e instalarlo a mano en cada servidor.
 - **Rotar la clave:** agrega la nueva clave pública a `RELEASE_KEYS_PEM` (`src/update.rs`) junto a la actual, publica
   una release, espera a que los servidores la tomen y solo entonces cambia el secreto.
+
+## Limpieza de imágenes
+
+Las imágenes que no llegaron por un deploy (stacks que cambiaron de versión, descargas a mano, apps borradas, huérfanas)
+no las borra nadie. `image prune` muestra las que ningún contenedor usa (tampoco uno detenido), no están entre las de
+rollback de ninguna app y tienen más de `--days` días (7 por defecto); con `--apply` las borra, sin `-f`.
+
+```sh
+hostingctl image prune                 # qué se borraría
+hostingctl image prune --apply
+hostingctl image auto-prune enable     # domingos 04:30 (+ hasta 30 min), --schedule y --days para cambiarlo
+hostingctl image auto-prune status
+```
+
+No usa `docker image prune -a`, que también borraría las imágenes de rollback.
 
 ## Actualización automática
 

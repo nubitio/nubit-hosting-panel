@@ -8,6 +8,7 @@ mod docker;
 mod doctor;
 mod envfile;
 mod export;
+mod images;
 mod mssql;
 mod schedule;
 mod ssh;
@@ -91,6 +92,8 @@ enum Command {
     },
     /// Actualizar hostingctl automáticamente con un timer de systemd
     AutoUpdate(AutoUpdateCommand),
+    /// Imágenes de Docker que nadie usa: listarlas, borrarlas y programar la limpieza
+    Image(ImageCommand),
     /// Agente de nubit-control: recibe y aplica comandos de hosting
     Agent(AgentCli),
     /// Importar metadata del panel desde JSON
@@ -372,6 +375,45 @@ enum AgentSubcommand {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+}
+
+#[derive(Args)]
+struct ImageCommand {
+    #[command(subcommand)]
+    command: ImageSubcommand,
+}
+
+#[derive(Subcommand)]
+enum ImageSubcommand {
+    /// Mostrar (o borrar, con --apply) las imágenes sin contenedor, fuera del
+    /// rollback de las apps y con más de --days días
+    Prune {
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Limpieza periódica con un timer de systemd
+    AutoPrune {
+        #[command(subcommand)]
+        command: AutoPruneSubcommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutoPruneSubcommand {
+    /// Instalar el timer (por defecto los domingos a las 04:30, con hasta 30 min de azar)
+    Enable {
+        #[arg(long, default_value = "Sun *-*-* 04:30:00")]
+        schedule: String,
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        /// Binario a ejecutar; por defecto el actual
+        #[arg(long)]
+        binary: Option<String>,
+    },
+    Disable,
+    Status,
 }
 
 #[derive(Args)]
@@ -1339,6 +1381,71 @@ fn main() -> Result<()> {
                     );
                 }
             }
+        },
+        Command::Image(cmd) => match cmd.command {
+            ImageSubcommand::Prune { days, apply } => {
+                if days < 1 {
+                    bail!("--days debe ser al menos 1");
+                }
+                let report = images::prune(
+                    &store,
+                    cfg.deploy_keep_images,
+                    chrono::Duration::days(days),
+                    apply,
+                )?;
+                images::print(&report, apply, days);
+                if !report.failed.is_empty() {
+                    std::process::exit(1);
+                }
+            }
+            ImageSubcommand::AutoPrune { command } => match command {
+                AutoPruneSubcommand::Enable {
+                    schedule,
+                    days,
+                    binary,
+                } => {
+                    if days < 1 {
+                        bail!("--days debe ser al menos 1");
+                    }
+                    let binary = match binary {
+                        Some(binary) => binary,
+                        None => std::env::current_exe()?
+                            .canonicalize()?
+                            .display()
+                            .to_string(),
+                    };
+                    if binary.chars().any(char::is_whitespace) {
+                        bail!("la ruta del binario no puede tener espacios: {binary}");
+                    }
+                    schedule::install_job(
+                        &schedule::IMAGE_PRUNE,
+                        &schedule,
+                        &format!("{binary} image prune --days {days} --apply"),
+                    )?;
+                    println!(
+                        "✓ limpieza de imágenes activada: hostingctl-image-prune.timer ({schedule})"
+                    );
+                    println!("  logs:   journalctl -u hostingctl-image-prune.service");
+                }
+                AutoPruneSubcommand::Disable => {
+                    schedule::uninstall_job(&schedule::IMAGE_PRUNE)?;
+                    println!("✓ limpieza de imágenes desactivada");
+                }
+                AutoPruneSubcommand::Status => {
+                    let s = schedule::job_status(&schedule::IMAGE_PRUNE)?;
+                    println!("enabled: {}", s.enabled);
+                    println!(
+                        "last:    {}{}",
+                        s.last_run.unwrap_or_else(|| "never".to_string()),
+                        s.last_result.map(|r| format!(" ({r})")).unwrap_or_default()
+                    );
+                    println!(
+                        "next:    {}",
+                        s.next_run.unwrap_or_else(|| "unknown".to_string())
+                    );
+                    println!("logs:    journalctl -u hostingctl-image-prune.service");
+                }
+            },
         },
         Command::AutoUpdate(cmd) => match cmd.command {
             AutoUpdateSubcommand::Enable { schedule, binary } => {
