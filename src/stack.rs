@@ -451,10 +451,17 @@ impl Model {
         }
         if let Some(top) = config.as_object() {
             for (key, value) in top {
-                if key == "services" || key == "name" || key.starts_with("x-") {
+                if key == "services" || key == "name" {
                     continue;
                 }
-                uses(GLOBAL, value, &mut model.refs);
+                // Compose interpola también los bloques `x-*` (aunque ningún servicio
+                // los use): una `${VAR:?}` ahí sin valor hace fallar todo el proyecto.
+                let owner = if key.starts_with("x-") {
+                    key.as_str()
+                } else {
+                    GLOBAL
+                };
+                uses(owner, value, &mut model.refs);
             }
         }
         if let Some(secrets) = config.get("secrets").and_then(Value::as_object) {
@@ -489,6 +496,18 @@ impl Model {
             .into_iter()
             .map(|(k, _)| k)
             .filter(|k| !self.refs.contains_key(k))
+            .collect()
+    }
+
+    /// Variables que solo usan bloques `x-*`: si ningún servicio fusiona ese bloque
+    /// (`<<: *ancla`), sobran el bloque y la variable, en ese orden.
+    pub fn only_in_extensions(&self) -> Vec<String> {
+        self.refs
+            .iter()
+            .filter(|(_, u)| {
+                !u.services.is_empty() && u.services.iter().all(|s| s.starts_with("x-"))
+            })
+            .map(|(k, _)| k.clone())
             .collect()
     }
 
@@ -619,6 +638,84 @@ pub fn model(stack: &Stack) -> Result<Model> {
     let (json, _) = compose_output(stack, &["config", "--no-interpolate", "--format", "json"])?;
     let config: Value = serde_json::from_str(&json).wrap_err("salida de compose config")?;
     Ok(Model::from_json(&config, &env_path(stack)))
+}
+
+/// Imágenes de bases de datos: necesitan tiempo para cerrarse limpias.
+const DATABASE_IMAGES: &[&str] = &[
+    "mariadb", "mysql", "percona", "postgres", "postgis", "mongo",
+];
+
+/// Menos que esto y una base grande puede no alcanzar a cerrarse.
+const MIN_DB_GRACE_SECS: u64 = 30;
+
+/// Bases de datos sin `stop_grace_period` suficiente. Docker espera 10 s por
+/// defecto antes de matarlas: al arrancar tienen que recuperarse del corte.
+pub fn grace_warnings(config: &Value) -> Vec<String> {
+    let Some(services) = config.get("services").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    services
+        .iter()
+        .filter_map(|(name, svc)| {
+            let image = svc.get("image").and_then(Value::as_str)?;
+            let repo = image.rsplit('/').next().unwrap_or(image);
+            let repo = repo.split([':', '@']).next().unwrap_or(repo);
+            if !DATABASE_IMAGES.iter().any(|db| repo.starts_with(db)) {
+                return None;
+            }
+            let grace = svc.get("stop_grace_period").and_then(Value::as_str);
+            match grace.map(duration_secs) {
+                Some(Some(secs)) if secs >= MIN_DB_GRACE_SECS => None,
+                Some(_) => Some(format!(
+                    "{name} ({repo}): stop_grace_period {} es poco para una base de datos; usa 2m",
+                    grace.unwrap_or_default()
+                )),
+                None => Some(format!(
+                    "{name} ({repo}): sin stop_grace_period, Docker la mata a los 10 s al detenerla; \
+                     agrega `stop_grace_period: 2m` al servicio"
+                )),
+            }
+        })
+        .collect()
+}
+
+/// Segundos de una duración de compose (`2m`, `1m30s`, `90s`, `500ms`).
+fn duration_secs(text: &str) -> Option<u64> {
+    let mut total_ms: u64 = 0;
+    let mut number = String::new();
+    let mut chars = text.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() || c == '.' {
+            number.push(c);
+            continue;
+        }
+        let mut unit = c.to_string();
+        if c == 'm' && chars.peek() == Some(&'s') {
+            unit.push(chars.next()?);
+        }
+        let value: f64 = number.parse().ok()?;
+        number.clear();
+        let ms = match unit.as_str() {
+            "h" => value * 3_600_000.0,
+            "m" => value * 60_000.0,
+            "s" => value * 1_000.0,
+            "ms" => value,
+            _ => return None,
+        };
+        total_ms += ms as u64;
+    }
+    if !number.is_empty() {
+        // Un número solo son segundos.
+        total_ms += (number.parse::<f64>().ok()? * 1_000.0) as u64;
+    }
+    Some(total_ms / 1_000)
+}
+
+/// Avisos de `stop_grace_period` con la configuración interpolada.
+pub fn database_warnings(stack: &Stack) -> Result<Vec<String>> {
+    let (json, _) = compose_output(stack, &["config", "--format", "json"])?;
+    let config: Value = serde_json::from_str(&json).wrap_err("salida de compose config")?;
+    Ok(grace_warnings(&config))
 }
 
 /// Errores (p. ej. `${VAR:?}` sin valor) y avisos de compose con el `.env` actual.
@@ -1076,6 +1173,14 @@ pub fn print_check(stack: &Stack) -> Result<bool> {
     if !unused.is_empty() {
         println!("\nen el .env sin uso: {}", unused.join(", "));
     }
+    let extension_only = model.only_in_extensions();
+    if !extension_only.is_empty() {
+        println!(
+            "\nsolo las usan bloques x-* (no las borres del .env sin quitar antes el bloque del yml, \
+             si ningún servicio lo fusiona): {}",
+            extension_only.join(", ")
+        );
+    }
     if !model.secrets.is_empty() {
         println!("\nsecretos de archivo:");
         for s in &model.secrets {
@@ -1096,6 +1201,9 @@ pub fn print_check(stack: &Stack) -> Result<bool> {
         Ok(warnings) => {
             for w in warnings {
                 println!("\naviso de compose: {w}");
+            }
+            for w in database_warnings(stack).unwrap_or_default() {
+                println!("\naviso: {w}");
             }
         }
         Err(e) => {
@@ -1248,7 +1356,8 @@ mod tests {
         assert_eq!(model.used_by("VOLUME_NAME"), "(global)");
         assert!(model.refs["DB_ROOT_PASSWORD"].required);
         assert!(!model.refs["DB_NAME"].needs_value);
-        assert!(!model.refs.contains_key("IGNORED"));
+        assert_eq!(model.used_by("IGNORED"), "x-common");
+        assert_eq!(model.only_in_extensions(), vec!["IGNORED"]);
         assert!(model.env_file_services.is_empty());
         assert_eq!(
             model.secrets,
@@ -1259,8 +1368,44 @@ mod tests {
             }]
         );
         let env = DotEnv::parse("DB_ROOT_PASSWORD=x\nREDIS_PASSWORD=y\nOLD=1\n").unwrap();
-        assert_eq!(model.missing(&env), vec!["DB_TAG", "OTEL_ENDPOINT"]);
+        assert_eq!(
+            model.missing(&env),
+            vec!["DB_TAG", "IGNORED", "OTEL_ENDPOINT"]
+        );
         assert_eq!(model.unused(&env), vec!["OLD"]);
+    }
+
+    #[test]
+    fn vars_used_only_by_an_extension_are_not_unused() {
+        let model = Model::from_json(&sample_config(), Path::new("/s/.env"));
+        let env = DotEnv::parse("IGNORED=1\n").unwrap();
+        assert!(model.unused(&env).is_empty());
+    }
+
+    #[test]
+    fn databases_without_enough_grace_are_flagged() {
+        let config = serde_json::json!({"services": {
+            "db": {"image": "mariadb:11.4"},
+            "pg": {"image": "docker.io/library/postgres:17@sha256:abc", "stop_grace_period": "2m0s"},
+            "short": {"image": "mysql:8", "stop_grace_period": "10s"},
+            "redis": {"image": "redis:8-alpine"},
+            "built": {"build": "."}
+        }});
+        let warnings = grace_warnings(&config);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].starts_with("db (mariadb): sin stop_grace_period"));
+        assert!(warnings[1].starts_with("short (mysql): stop_grace_period 10s"));
+    }
+
+    #[test]
+    fn compose_durations() {
+        assert_eq!(duration_secs("2m"), Some(120));
+        assert_eq!(duration_secs("2m0s"), Some(120));
+        assert_eq!(duration_secs("1m30s"), Some(90));
+        assert_eq!(duration_secs("1h"), Some(3600));
+        assert_eq!(duration_secs("500ms"), Some(0));
+        assert_eq!(duration_secs("45"), Some(45));
+        assert_eq!(duration_secs("soon"), None);
     }
 
     #[test]
