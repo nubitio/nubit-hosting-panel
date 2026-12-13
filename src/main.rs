@@ -11,6 +11,7 @@ mod export;
 mod mssql;
 mod schedule;
 mod ssh;
+mod stack;
 mod store;
 mod tui;
 mod update;
@@ -63,6 +64,8 @@ enum Command {
     Deploy(DeployCommand),
     /// Variables de entorno y secretos de las apps desplegadas (como el editor de Portainer)
     Env(EnvCommand),
+    /// Stacks de compose (DB, Redis, Mercure...): su .env, placeholders y secretos
+    Stack(StackCommand),
     /// Entrada para claves de deploy SSH (comando forzado en authorized_keys)
     #[command(hide = true)]
     DeploySsh {
@@ -202,6 +205,141 @@ enum EnvSubcommand {
         version: String,
         #[command(flatten)]
         apply: EnvApply,
+    },
+}
+
+#[derive(Args)]
+struct StackCommand {
+    #[command(subcommand)]
+    command: StackSubcommand,
+}
+
+#[derive(Subcommand)]
+enum StackSubcommand {
+    /// Registrar un proyecto de compose existente (no toca el yml)
+    Add {
+        name: String,
+        /// Carpeta del proyecto
+        dir: PathBuf,
+        /// Nombre del proyecto de compose (por defecto, el de sus contenedores o la carpeta)
+        #[arg(long)]
+        project: Option<String>,
+        /// Archivo de compose (por defecto compose.yml / docker-compose.yml de la carpeta)
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Archivo de interpolación (por defecto <carpeta>/.env)
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+    },
+    List,
+    /// Olvidar un stack (no toca archivos ni contenedores)
+    Delete {
+        name: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Variables del .env del stack
+    Env {
+        #[command(subcommand)]
+        command: StackEnvSubcommand,
+    },
+    /// Secretos de archivo declarados en el yml (secrets: <nombre>: file: ...)
+    Secret {
+        #[command(subcommand)]
+        command: StackSecretSubcommand,
+    },
+    /// Placeholders del yml: qué servicio usa cada variable, cuáles faltan y cuáles sobran
+    Check {
+        name: String,
+    },
+    /// Qué servicios tienen cambios sin aplicar
+    Status {
+        name: String,
+    },
+    /// Recrear los servicios con cambios pendientes (muestra el plan y pide confirmar)
+    Apply {
+        name: String,
+        /// Solo estos servicios (repetible)
+        #[arg(long = "service")]
+        services: Vec<String>,
+        /// `docker compose up -d` de todo el proyecto: compose decide qué recrear
+        #[arg(long, conflicts_with = "services")]
+        all: bool,
+        /// Mostrar el plan sin aplicar
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum StackEnvSubcommand {
+    /// Listar variables (secretos ocultos salvo --reveal) y qué servicio las usa
+    List {
+        name: String,
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// Imprimir un valor (revela secretos)
+    Get {
+        name: String,
+        key: String,
+    },
+    /// `CLAVE=valor`, o `CLAVE` sola para escribirlo oculto; --generate crea un secreto
+    Set {
+        name: String,
+        #[arg(required = true)]
+        vars: Vec<String>,
+        #[arg(long, value_name = "LARGO", num_args = 0..=1, default_missing_value = "48")]
+        generate: Option<usize>,
+    },
+    Unset {
+        name: String,
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+    /// Abrir el .env en $EDITOR y validarlo
+    Edit {
+        name: String,
+    },
+    /// Importar variables de otro archivo (o `-`); --replace deja el .env igual al importado
+    Import {
+        name: String,
+        file: PathBuf,
+        #[arg(long)]
+        replace: bool,
+    },
+    History {
+        name: String,
+    },
+    Restore {
+        name: String,
+        version: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum StackSecretSubcommand {
+    /// Secretos declarados, su archivo y qué servicios los montan (sin valores)
+    List {
+        name: String,
+    },
+    /// Escribir un secreto: el valor se pide oculto (o por stdin), o --generate
+    Set {
+        name: String,
+        secret: String,
+        #[arg(long, value_name = "LARGO", num_args = 0..=1, default_missing_value = "48")]
+        generate: Option<usize>,
+    },
+    /// Imprimir el contenido (revela el secreto)
+    Get {
+        name: String,
+        secret: String,
+    },
+    History {
+        name: String,
+        secret: String,
     },
 }
 
@@ -1563,6 +1701,7 @@ fn main() -> Result<()> {
             }
         },
         Command::Env(cmd) => run_env(&cfg, &store, cmd.command)?,
+        Command::Stack(cmd) => run_stack(&store, cmd.command)?,
         Command::DeploySsh { key } => deploy::serve_ssh(&cfg, &store, &key)?,
         Command::Deploy(cmd) => match cmd.command {
             DeploySubcommand::Setup {
@@ -2257,13 +2396,7 @@ fn run_env(cfg: &Config, store: &Store, command: EnvSubcommand) -> Result<()> {
                         if arg.contains('=') {
                             bail!("con --generate pasa solo nombres, no `CLAVE=valor`");
                         }
-                        if !(16..=256).contains(&len) {
-                            bail!("--generate: largo entre 16 y 256");
-                        }
-                        (
-                            arg.clone(),
-                            Alphanumeric.sample_string(&mut rand::rng(), len),
-                        )
+                        (arg.clone(), generated_secret(len)?)
                     }
                     None => envfile::parse_assignment(arg)?,
                 };
@@ -2356,6 +2489,302 @@ fn run_env(cfg: &Config, store: &Store, command: EnvSubcommand) -> Result<()> {
             let file = envfile::load(&path)?;
             let changes = envfile::save(&target.path, &file)?;
             finish(&app, &target, &file, &changes, &apply)?;
+        }
+    }
+    Ok(())
+}
+
+fn generated_secret(len: usize) -> Result<String> {
+    if !(16..=256).contains(&len) {
+        bail!("--generate: largo entre 16 y 256");
+    }
+    Ok(Alphanumeric.sample_string(&mut rand::rng(), len))
+}
+
+fn run_stack(store: &Store, command: StackSubcommand) -> Result<()> {
+    match command {
+        StackSubcommand::Add {
+            name,
+            dir,
+            project,
+            file,
+            env_file,
+        } => {
+            let dir = std::fs::canonicalize(&dir).map_err(|e| eyre!("{}: {e}", dir.display()))?;
+            let project = project.unwrap_or_else(|| stack::guess_project(&dir));
+            let added =
+                store.add_stack(&name, &dir, &project, file.as_deref(), env_file.as_deref())?;
+            // Validar que compose entiende el proyecto; si no, no queda registrado.
+            if let Err(e) = stack::model(&added) {
+                store.delete_stack(&name)?;
+                return Err(e.wrap_err("compose no pudo leer el proyecto; no se registró"));
+            }
+            let containers = stack::container_count(&project);
+            println!(
+                "stack {name}: proyecto {project}, {} ({containers} contenedores)",
+                stack::compose_file(&added)?.display(),
+            );
+            if containers == 0 {
+                println!(
+                    "aviso: ningún contenedor usa el proyecto '{project}'; si ya corre con otro nombre, usa --project"
+                );
+            }
+        }
+        StackSubcommand::List => {
+            for s in store.list_stacks()? {
+                println!("{}  proyecto {}  {}", s.name, s.project, s.dir.display());
+            }
+        }
+        StackSubcommand::Delete { name, yes } => {
+            require_yes(yes, "stack delete")?;
+            store.delete_stack(&name)?;
+            println!("stack {name} olvidado (archivos y contenedores intactos)");
+        }
+        StackSubcommand::Env { command } => run_stack_env(store, command)?,
+        StackSubcommand::Secret { command } => match command {
+            StackSecretSubcommand::List { name } => stack::print_secrets(&store.stack(&name)?)?,
+            StackSecretSubcommand::Set {
+                name,
+                secret,
+                generate,
+            } => {
+                let st = store.stack(&name)?;
+                let model = stack::model(&st)?;
+                let file = model.secret(&secret)?.file.clone();
+                let value = match generate {
+                    Some(len) => generated_secret(len)?,
+                    None => envfile::parse_assignment(&secret)?.1,
+                };
+                if value.is_empty() {
+                    bail!("valor vacío: no se escribió nada");
+                }
+                let existed = file.exists();
+                stack::write_secret(&file, &value)?;
+                // Solo nombres: nunca se compara ni se imprime el valor.
+                let changes = envfile::Diff {
+                    added: if existed {
+                        vec![]
+                    } else {
+                        vec![secret.clone()]
+                    },
+                    changed: if existed {
+                        vec![secret.clone()]
+                    } else {
+                        vec![]
+                    },
+                    removed: vec![],
+                };
+                let warnings: Vec<String> = stack::secret_permission_warning(&file)
+                    .into_iter()
+                    .collect();
+                stack::report_saved(&st, &file.display().to_string(), &changes, &warnings);
+            }
+            StackSecretSubcommand::Get { name, secret } => {
+                let st = store.stack(&name)?;
+                let file = stack::model(&st)?.secret(&secret)?.file.clone();
+                match stack::read_secret(&file)? {
+                    Some(v) => println!("{v}"),
+                    None => bail!("{} no existe", file.display()),
+                }
+            }
+            StackSecretSubcommand::History { name, secret } => {
+                let st = store.stack(&name)?;
+                let file = stack::model(&st)?.secret(&secret)?.file.clone();
+                let versions = envfile::history(&file)?;
+                if versions.is_empty() {
+                    println!("sin versiones anteriores de {}", file.display());
+                }
+                for (stamp, path) in versions {
+                    println!("{stamp}  {}", path.display());
+                }
+            }
+        },
+        StackSubcommand::Check { name } => {
+            if !stack::print_check(&store.stack(&name)?)? {
+                std::process::exit(1);
+            }
+        }
+        StackSubcommand::Status { name } => stack::print_status(&store.stack(&name)?)?,
+        StackSubcommand::Apply {
+            name,
+            services,
+            all,
+            dry_run,
+            yes,
+        } => {
+            let st = store.stack(&name)?;
+            for warning in stack::validate(&st)? {
+                println!("aviso de compose: {warning}");
+            }
+            let services = if all || !services.is_empty() {
+                services
+            } else {
+                let pending: Vec<String> = stack::status(&st)?
+                    .into_iter()
+                    .filter(|s| s.is_pending())
+                    .map(|s| s.service)
+                    .collect();
+                if pending.is_empty() {
+                    println!("nada pendiente: todos los servicios están al día");
+                    return Ok(());
+                }
+                pending
+            };
+            if all {
+                println!("plan (docker compose up -d de todo {}):", st.project);
+            } else {
+                println!("plan: recrear {}", services.join(", "));
+            }
+            for line in stack::plan(&st, &services, all)? {
+                println!("  {line}");
+            }
+            if dry_run {
+                return Ok(());
+            }
+            if !yes
+                && !envfile::ask_yes(
+                    "¿Aplicar? Los servicios se reinician unos segundos [s/N] ",
+                    false,
+                )?
+            {
+                bail!("cancelado (usa --yes sin terminal)");
+            }
+            stack::apply(&st, &services, all)?;
+            println!("✓ aplicado");
+        }
+    }
+    Ok(())
+}
+
+fn run_stack_env(store: &Store, command: StackEnvSubcommand) -> Result<()> {
+    let open = |name: &str| -> Result<(store::Stack, PathBuf, stack::DotEnv)> {
+        let st = store.stack(name)?;
+        let path = stack::env_path(&st);
+        let env = stack::load_env(&path)?;
+        Ok((st, path, env))
+    };
+    let finish = |st: &store::Stack,
+                  path: &std::path::Path,
+                  env: &stack::DotEnv,
+                  changes: &envfile::Diff| {
+        stack::report_saved(st, &path.display().to_string(), changes, &env.warnings());
+        if let Ok(model) = stack::model(st) {
+            let missing = model.missing(env);
+            if !missing.is_empty() {
+                println!(
+                    "aviso: el yml usa sin default y no están: {}",
+                    missing.join(", ")
+                );
+            }
+        }
+    };
+    match command {
+        StackEnvSubcommand::List { name, reveal } => {
+            stack::print_env(&store.stack(&name)?, reveal)?
+        }
+        StackEnvSubcommand::Get { name, key } => {
+            let (_, path, env) = open(&name)?;
+            match env.get(&key) {
+                Some(v) => println!("{v}"),
+                None => bail!("{key} no está en {}", path.display()),
+            }
+        }
+        StackEnvSubcommand::Set {
+            name,
+            vars,
+            generate,
+        } => {
+            let (st, path, mut env) = open(&name)?;
+            for arg in &vars {
+                let (key, value) = match generate {
+                    Some(len) => {
+                        if arg.contains('=') {
+                            bail!("con --generate pasa solo nombres, no `CLAVE=valor`");
+                        }
+                        (arg.clone(), generated_secret(len)?)
+                    }
+                    None => envfile::parse_assignment(arg)?,
+                };
+                env.set(&key, &value)?;
+            }
+            let changes = stack::save_env(&path, &env)?;
+            finish(&st, &path, &env, &changes);
+        }
+        StackEnvSubcommand::Unset { name, keys } => {
+            let (st, path, mut env) = open(&name)?;
+            for key in &keys {
+                if !env.unset(key) {
+                    eprintln!("aviso: {key} no estaba");
+                }
+            }
+            let changes = stack::save_env(&path, &env)?;
+            finish(&st, &path, &env, &changes);
+        }
+        StackEnvSubcommand::Edit { name } => {
+            let (st, path, previous) = open(&name)?;
+            let header = "# CLAVE=valor. Formato de compose: 'literal', \"con escapes\", $VAR se interpola.\n";
+            match envfile::edit_text(&path, header, 0o600, &|t| {
+                stack::DotEnv::parse(t).map(|_| ())
+            })? {
+                Some(text) => {
+                    let env = stack::DotEnv::parse(&text)?;
+                    let changes = stack::diff_vars(&previous.vars(), &env.vars());
+                    finish(&st, &path, &env, &changes);
+                }
+                None => println!("sin cambios"),
+            }
+        }
+        StackEnvSubcommand::Import {
+            name,
+            file,
+            replace,
+        } => {
+            let (st, path, mut env) = open(&name)?;
+            let text = if file.as_os_str() == "-" {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+                text
+            } else {
+                std::fs::read_to_string(&file)?
+            };
+            let incoming = stack::DotEnv::parse(&text)?;
+            if replace {
+                env = incoming;
+            } else {
+                for (k, v) in incoming.vars() {
+                    env.set(&k, &v)?;
+                }
+            }
+            let changes = stack::save_env(&path, &env)?;
+            finish(&st, &path, &env, &changes);
+        }
+        StackEnvSubcommand::History { name } => {
+            let (_, path, current) = open(&name)?;
+            let versions = envfile::history(&path)?;
+            if versions.is_empty() {
+                println!("sin versiones anteriores de {}", path.display());
+            } else {
+                println!("versión               qué cambia si la restauras");
+            }
+            for (stamp, version) in versions {
+                let old = stack::load_env(&version)?;
+                println!(
+                    "{stamp}  {}",
+                    stack::diff_vars(&current.vars(), &old.vars()).summary()
+                );
+            }
+        }
+        StackEnvSubcommand::Restore { name, version } => {
+            let (st, path, _) = open(&name)?;
+            let (_, file) = envfile::history(&path)?
+                .into_iter()
+                .find(|(stamp, _)| *stamp == version)
+                .ok_or_else(|| {
+                    eyre!("no hay versión {version} (ver `hostingctl stack env history`)")
+                })?;
+            let env = stack::load_env(&file)?;
+            let changes = stack::save_env(&path, &env)?;
+            finish(&st, &path, &env, &changes);
         }
     }
     Ok(())

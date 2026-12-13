@@ -22,6 +22,7 @@
 - WordPress (`wp provision`) con límites: el contenedor tiene `mem_limit: 768m` y Apache prefork como máximo 20 procesos (`apache-mpm.conf` en la carpeta del sitio). Sin ellos, un escáner de vulnerabilidades levanta 150 procesos por sitio y deja al servidor sin memoria. Caddy corta antes de PHP las rutas que buscan esos escáneres (`/.env*`, `/env.*`, `/wp-config*`, respaldos `.bak`, `.bkp`, `.old`, `.orig`, `.swp`, `~`, dumps y comprimidos).
 - `status` y `doctor` para diagnóstico del VPS.
 - Variables de entorno y secretos de cada app (`env` y la TUI), con secretos ocultos, historial y aviso de cambios sin aplicar.
+- Stacks de compose (`stack`): .env, placeholders del yml (faltantes, sin uso, quién usa qué), secretos de archivo y `apply` de solo lo pendiente.
 - Deploys blue/green sin downtime desde CI (`deploy`), con historial, rollback y claves SSH limitadas por app.
 - Agente de nubit-control (`agent`): recibe y aplica comandos de hosting con el contrato de nubit-agent.
 - Auto-update con timer de systemd (`auto-update enable`), que no interrumpe deploys y vuelve a la versión anterior si la nueva no arranca.
@@ -332,6 +333,31 @@ En la TUI: pestaña Apps → `v`. Muestra el archivo de la app y el de cada rol 
 - Se ocultan los nombres que parecen secretos (`SECRET`, `PASS`, `TOKEN`, `KEY`, `DSN`, `AUTH`…) y, en una URL, solo la contraseña (`mysql://efact:••••@db/efact`).
 - "Sin aplicar" compara el entorno del contenedor con el de la imagen más los archivos; las tareas (`--kind task`) no tienen contenedor y toman las variables en cada deploy.
 - Para un agente (p. ej. Claude por SSH): `list`, `status`, `set --generate`, `unset`, `history` y `apply` nunca imprimen un secreto, y los resúmenes solo dan nombres. `get`, `--reveal` y `edit` sí los muestran. Los secretos que vienen de fuera los escribe una persona con `env set … CLAVE` (prompt oculto). Esto es una convención: quien tenga root por SSH puede leer el archivo.
+
+### Stacks de compose
+
+Lo que no despliega `hostingctl deploy` (base de datos, Redis, Mercure, otel: p. ej. `/opt/stacks/efact`) sigue en su proyecto de compose. hostingctl gestiona su `.env` y sus secretos de archivo, **nunca escribe el yml**: lo lee con `docker compose config`, así anclas, `extends` e `include` se resuelven igual que en compose.
+
+```sh
+hostingctl stack add efact /opt/stacks/efact      # proyecto: el que ya usan sus contenedores (o --project)
+hostingctl stack check efact                      # qué servicio usa cada variable, cuáles faltan, cuáles sobran
+hostingctl stack env list efact                   # secretos ocultos; --reveal para verlos
+hostingctl stack env set efact MYSQL_PASSWORD     # sin '=': valor oculto; --generate para uno aleatorio
+hostingctl stack env edit efact                   # $EDITOR, valida antes de guardar
+hostingctl stack secret list efact                # secretos de archivo y quién los monta (sin valores)
+hostingctl stack secret set efact db_pass --generate
+hostingctl stack status efact                     # qué servicio tiene cambios sin aplicar
+hostingctl stack apply efact                      # plan (dry-run), confirma y recrea solo esos servicios
+hostingctl stack apply efact --all                # `up -d` de todo el proyecto: compose decide
+```
+
+En la TUI: pestaña `7 Stacks` → `Enter`. Tres vistas (`←→`/`Tab`): **Variables** (con qué servicio usa cada una; las que el yml pide y el `.env` no tiene aparecen al final para completarlas con `e`), **Secretos** y **Servicios** (al día o qué les falta). `A` muestra el plan y aplica.
+
+- Placeholders: `${VAR}` y `$VAR` sin valor quedan vacíos (compose solo avisa); `${VAR:?}` sin valor impide arrancar; `${VAR:-x}` usa el default. Un servicio con `env_file: .env` usa todas las variables.
+- El `.env` es el de compose, no un env-file de Docker: `'...'` es literal, `"..."` acepta `\n`, `\"`, `\\` y `\$`, y `$VAR` sin comillas simples se interpola. `set` cita el valor solo si hace falta para que llegue tal cual. Comentarios y orden se conservan; cada guardado es atómico, 0600 y queda en `.history/`.
+- Secretos: solo los `secrets: <nombre>: file: <ruta>` que ya declara el yml. Se escriben sin salto de línea final. Un archivo nuevo queda 0644 (compose lo monta tal cual y el contenedor puede no correr como root) dentro de una carpeta 0700; uno existente conserva sus permisos.
+- "Sin aplicar" es lo que `up` recrearía: el hash de configuración de compose (`config --hash`) distinto del label del contenedor (cubre variables usadas en `command`, imagen, puertos...), más los secretos modificados después del arranque del contenedor (un secreto nuevo no cambia el hash). Se muestran solo los nombres de las variables.
+- `apply` corre `up -d --no-deps --force-recreate` solo en los servicios pendientes. No usa `--remove-orphans`. Ojo: no hay blue/green, el servicio se reinicia unos segundos. Contenedores creados por Portainer u otra versión de compose pueden aparecer pendientes por diferencias de hash; el plan lo muestra antes de confirmar.
 
 ## Agente de nubit-control
 
