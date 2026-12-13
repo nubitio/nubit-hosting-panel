@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use crate::{
     backup, caddy,
     config::Config,
-    db, docker, doctor, ssh,
+    db, docker, doctor, envfile, ssh,
     store::{
         App as HostingApp, Client, DatabaseGrant, DbServer, DomainAlias, SshKey, SshUser, Store,
     },
@@ -290,6 +290,7 @@ enum FormKind {
     AddAlias,
     WpStart,
     WpMigration,
+    EnvVar,
 }
 
 #[derive(Clone, Copy)]
@@ -301,6 +302,8 @@ enum ConfirmKind {
     DeleteSshUser,
     DeleteSshKey,
     DeleteAlias,
+    EnvUnset,
+    EnvApply,
 }
 
 enum Modal {
@@ -326,6 +329,7 @@ enum Modal {
     Job(JobModal),
     Logs(LogsModal),
     Shell(Box<ShellModal>),
+    Env(Box<EnvModal>),
 }
 
 enum JobEvent {
@@ -343,6 +347,82 @@ struct JobModal {
     done: bool,
     success: bool,
     rx: mpsc::Receiver<JobEvent>,
+}
+
+/// Variables de entorno de una app: el archivo de la app y uno por rol.
+struct EnvModal {
+    app: HostingApp,
+    targets: Vec<envfile::Target>,
+    idx: usize,
+    vars: Vec<(String, String)>,
+    warnings: Vec<String>,
+    table: TableState,
+    reveal: bool,
+    sync: Vec<(bool, String)>,
+    message: Option<String>,
+}
+
+impl EnvModal {
+    fn target(&self) -> &envfile::Target {
+        &self.targets[self.idx]
+    }
+
+    fn reload_file(&mut self) {
+        match envfile::load(&self.target().path) {
+            Ok(file) => {
+                self.vars = file.vars();
+                self.warnings = file.warnings();
+            }
+            Err(e) => {
+                self.vars.clear();
+                self.warnings = vec![format!("{e:#}")];
+            }
+        }
+        self.sync = envfile::sync_lines(self.target());
+        let len = self.vars.len();
+        match self.table.selected() {
+            _ if len == 0 => self.table.select(None),
+            Some(i) if i >= len => self.table.select(Some(len - 1)),
+            None => self.table.select(Some(0)),
+            _ => {}
+        }
+    }
+
+    fn selected_var(&self) -> Option<&(String, String)> {
+        self.table.selected().and_then(|i| self.vars.get(i))
+    }
+
+    /// `cliente␟app␟rol␟clave` para formularios y confirmaciones.
+    fn payload(&self, key: &str) -> String {
+        [
+            self.app.client_slug.as_str(),
+            self.app.slug.as_str(),
+            self.target().role.as_deref().unwrap_or(""),
+            key,
+        ]
+        .join("\u{1f}")
+    }
+}
+
+struct EnvRef {
+    client: String,
+    slug: String,
+    role: Option<String>,
+    key: String,
+}
+
+fn decode_env_payload(payload: &str) -> EnvRef {
+    let mut parts = payload.split('\u{1f}');
+    let mut next = || parts.next().unwrap_or("").to_string();
+    let client = next();
+    let slug = next();
+    let role = Some(next()).filter(|r| !r.is_empty());
+    EnvRef {
+        client,
+        slug,
+        role,
+        key: next(),
+    }
 }
 
 struct LogsModal {
@@ -447,6 +527,8 @@ struct TuiState {
     filter_active: bool,
     status: String,
     modal: Modal,
+    /// Argumentos de `hostingctl env edit` a correr fuera de la TUI (editor externo).
+    editor_request: Option<Vec<String>>,
 }
 
 impl TuiState {
@@ -482,6 +564,7 @@ impl TuiState {
             filter_active: false,
             status: String::new(),
             modal: Modal::None,
+            editor_request: None,
             apps,
         };
         s.refresh_container_status();
@@ -1141,6 +1224,65 @@ impl TuiState {
         }
     }
 
+    fn open_env(&mut self, store: &Store, cfg: &Config) {
+        if self.tab != ActiveTab::Apps || self.app_focus != AppFocus::Apps {
+            self.status = "Selecciona una app (pestaña Apps)".to_string();
+            return;
+        }
+        let Some(app) = self.selected_app().cloned() else {
+            self.status = "Selecciona una app primero (↑↓)".to_string();
+            return;
+        };
+        self.show_env(store, cfg, &app.client_slug, &app.slug, None, None);
+    }
+
+    /// Abre (o reabre tras un formulario) la ventana de variables en el archivo `role`.
+    fn show_env(
+        &mut self,
+        store: &Store,
+        cfg: &Config,
+        client: &str,
+        slug: &str,
+        role: Option<&str>,
+        message: Option<String>,
+    ) {
+        let Some(app) = self
+            .apps
+            .iter()
+            .find(|a| a.client_slug == client && a.slug == slug)
+            .cloned()
+        else {
+            self.modal = Modal::None;
+            self.status = format!("app no encontrada: {client}/{slug}");
+            return;
+        };
+        let targets = match envfile::targets(cfg, store, &app) {
+            Ok(t) => t,
+            Err(e) => {
+                self.modal = Modal::None;
+                self.status = format!("variables: {e:#}");
+                return;
+            }
+        };
+        let idx = targets
+            .iter()
+            .position(|t| t.role.as_deref() == role)
+            .unwrap_or(0);
+        let mut modal = EnvModal {
+            app,
+            targets,
+            idx,
+            vars: Vec::new(),
+            warnings: Vec::new(),
+            table: TableState::default(),
+            reveal: false,
+            sync: Vec::new(),
+            message,
+        };
+        modal.reload_file();
+        self.modal = Modal::Env(Box::new(modal));
+    }
+
     fn open_shell(&mut self, area: Rect) {
         if self.tab != ActiveTab::Apps || self.app_focus != AppFocus::Apps {
             self.status = "Selecciona una app con upstream de contenedor".to_string();
@@ -1526,6 +1668,7 @@ fn handle_main_key(
             };
         }
         KeyCode::Char('l') if state.tab == ActiveTab::Apps => state.open_logs(),
+        KeyCode::Char('v') if state.tab == ActiveTab::Apps => state.open_env(store, cfg),
         KeyCode::Char('s') if state.tab == ActiveTab::Apps => state.open_shell(area),
         KeyCode::Char('w') if state.tab == ActiveTab::Apps => state.open_wp_provision(),
         KeyCode::Char('p') if state.tab == ActiveTab::Databases => state.open_provision(),
@@ -1554,7 +1697,26 @@ fn handle_main_key(
 
 fn handle_form_key(state: &mut TuiState, code: KeyCode, store: &Store, cfg: &Config) -> Result<()> {
     match code {
-        KeyCode::Esc => state.modal = Modal::None,
+        KeyCode::Esc => {
+            if let Modal::Form {
+                kind: FormKind::EnvVar,
+                payload,
+                ..
+            } = &state.modal
+            {
+                let env = decode_env_payload(payload);
+                state.show_env(
+                    store,
+                    cfg,
+                    &env.client,
+                    &env.slug,
+                    env.role.as_deref(),
+                    None,
+                );
+            } else {
+                state.modal = Modal::None;
+            }
+        }
         KeyCode::Tab => {
             // Guardar foco anterior para detectar si salimos del campo Cliente
             let prev_focus = if let Modal::Form { focus, .. } = &state.modal {
@@ -1658,7 +1820,26 @@ fn handle_confirm_key(
     cfg: &Config,
 ) -> Result<()> {
     match code {
-        KeyCode::Esc => state.modal = Modal::None,
+        KeyCode::Esc => {
+            if let Modal::Confirm {
+                kind: ConfirmKind::EnvUnset | ConfirmKind::EnvApply,
+                payload,
+                ..
+            } = &state.modal
+            {
+                let env = decode_env_payload(payload);
+                state.show_env(
+                    store,
+                    cfg,
+                    &env.client,
+                    &env.slug,
+                    env.role.as_deref(),
+                    None,
+                );
+            } else {
+                state.modal = Modal::None;
+            }
+        }
         KeyCode::Enter => try_confirm(state, store, cfg)?,
         _ => {}
     }
@@ -1839,6 +2020,21 @@ fn try_submit(state: &mut TuiState, store: &Store, cfg: &Config) -> Result<()> {
                         payload: encode_wp_base(&data[0], &data[1], &data[2], &data[3]),
                     };
                 }
+            }
+        }
+        FormKind::EnvVar => {
+            let env = decode_env_payload(&payload);
+            let (key, value) = (data[0].clone(), data[1].clone());
+            match save_env_var(store, cfg, &env, &key, &value) {
+                Ok(summary) => state.show_env(
+                    store,
+                    cfg,
+                    &env.client,
+                    &env.slug,
+                    env.role.as_deref(),
+                    Some(summary),
+                ),
+                Err(e) => set_modal_error(&mut state.modal, format!("{e:#}")),
             }
         }
         FormKind::WpMigration => {
@@ -2133,6 +2329,35 @@ fn try_confirm(state: &mut TuiState, store: &Store, cfg: &Config) -> Result<()> 
             state.aliases_table.select(None);
             state.status = "✓ app eliminada".to_string();
         }
+        ConfirmKind::EnvUnset => {
+            let env = decode_env_payload(&payload);
+            let message = match unset_env_var(store, cfg, &env) {
+                Ok(summary) => summary,
+                Err(e) => format!("error: {e:#}"),
+            };
+            state.show_env(
+                store,
+                cfg,
+                &env.client,
+                &env.slug,
+                env.role.as_deref(),
+                Some(message),
+            );
+        }
+        ConfirmKind::EnvApply => {
+            let env = decode_env_payload(&payload);
+            state.modal = spawn_cli_job(
+                vec![
+                    "env".into(),
+                    "apply".into(),
+                    env.client.clone(),
+                    env.slug.clone(),
+                ],
+                format!(" Aplicando variables: {}/{} ", env.client, env.slug),
+                "✓ Variables aplicadas",
+                "✗ El redeploy falló (la versión anterior sigue sirviendo)",
+            );
+        }
         ConfirmKind::DeleteAlias => {
             store.delete_domain_alias(&payload)?;
             state.modal = Modal::None;
@@ -2234,6 +2459,263 @@ fn try_confirm(state: &mut TuiState, store: &Store, cfg: &Config) -> Result<()> 
         }
     }
     Ok(())
+}
+
+fn handle_env_key(state: &mut TuiState, code: KeyCode, store: &Store, cfg: &Config) -> Result<()> {
+    let Modal::Env(env) = &mut state.modal else {
+        return Ok(());
+    };
+    env.message = None;
+    match code {
+        KeyCode::Esc | KeyCode::Char('q') => state.modal = Modal::None,
+        KeyCode::Down | KeyCode::Char('j') => nav_down(&mut env.table, env.vars.len()),
+        KeyCode::Up | KeyCode::Char('k') => nav_up(&mut env.table, env.vars.len()),
+        KeyCode::Tab | KeyCode::Right => {
+            env.idx = (env.idx + 1) % env.targets.len();
+            env.table.select(None);
+            env.reload_file();
+        }
+        KeyCode::BackTab | KeyCode::Left => {
+            env.idx = (env.idx + env.targets.len() - 1) % env.targets.len();
+            env.table.select(None);
+            env.reload_file();
+        }
+        KeyCode::Char('v') => env.reveal = !env.reveal,
+        KeyCode::Char('a') => {
+            let payload = env.payload("");
+            state.modal = Modal::Form {
+                title: " Nueva variable ",
+                fields: vec![
+                    FormField::req("Clave", "APP_SECRET"),
+                    FormField::opt("Valor", "tal cual, sin comillas"),
+                ],
+                focus: 0,
+                kind: FormKind::EnvVar,
+                error: None,
+                payload,
+            };
+        }
+        KeyCode::Char('e') | KeyCode::Enter => {
+            if let Some((key, value)) = env.selected_var().cloned() {
+                let payload = env.payload(&key);
+                state.modal = Modal::Form {
+                    title: " Editar variable ",
+                    fields: vec![
+                        FormField::req("Clave", "APP_SECRET").prefill(&key),
+                        FormField::opt("Valor", "tal cual, sin comillas").prefill(&value),
+                    ],
+                    focus: 1,
+                    kind: FormKind::EnvVar,
+                    error: None,
+                    payload,
+                };
+            }
+        }
+        KeyCode::Char('g') => {
+            if let Some((key, _)) = env.selected_var().cloned() {
+                let payload = env.payload(&key);
+                state.modal = Modal::Form {
+                    title: " Generar secreto (no se muestra después) ",
+                    fields: vec![
+                        FormField::req("Clave", "APP_SECRET").prefill(&key),
+                        FormField::opt("Valor", "").prefill(&rand_secret()),
+                    ],
+                    focus: 1,
+                    kind: FormKind::EnvVar,
+                    error: None,
+                    payload,
+                };
+            }
+        }
+        KeyCode::Char('d') => {
+            if let Some((key, _)) = env.selected_var().cloned() {
+                state.modal = Modal::Confirm {
+                    message: format!("Quitar {key} de\n{}?", env.target().path.display()),
+                    kind: ConfirmKind::EnvUnset,
+                    payload: env.payload(&key),
+                };
+            }
+        }
+        KeyCode::Char('E') => {
+            let mut args = vec![
+                "env".to_string(),
+                "edit".to_string(),
+                env.app.client_slug.clone(),
+                env.app.slug.clone(),
+            ];
+            if let Some(role) = &env.target().role {
+                args.push("--role".into());
+                args.push(role.clone());
+            }
+            // El último elemento lleva a qué ventana volver.
+            args.push(env.payload(""));
+            state.editor_request = Some(args);
+        }
+        KeyCode::Char('A') => {
+            let image = crate::deploy::current_image(store, &env.app.id)
+                .unwrap_or_else(|e| format!("? ({e})"));
+            state.modal = Modal::Confirm {
+                message: format!(
+                    "Redesplegar {}/{} para aplicar las variables?\n\
+                     Imagen: {image}\n\
+                     Blue/green: corren las tareas, la web nueva\n\
+                     pasa el health check y luego toma el tráfico.",
+                    env.app.client_slug, env.app.slug
+                ),
+                kind: ConfirmKind::EnvApply,
+                payload: env.payload(""),
+            };
+        }
+        KeyCode::Char('r') => {
+            let (client, slug) = (env.app.client_slug.clone(), env.app.slug.clone());
+            let role = env.target().role.clone();
+            state.show_env(store, cfg, &client, &slug, role.as_deref(), None);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn env_target_for(store: &Store, cfg: &Config, env: &EnvRef) -> Result<envfile::Target> {
+    let app = store
+        .list_apps()?
+        .into_iter()
+        .find(|a| a.client_slug == env.client && a.slug == env.slug)
+        .ok_or_else(|| color_eyre::eyre::eyre!("app no encontrada"))?;
+    envfile::target(cfg, store, &app, env.role.as_deref())
+}
+
+/// Guarda una variable (renombrándola si cambió la clave) y resume el cambio.
+fn save_env_var(
+    store: &Store,
+    cfg: &Config,
+    env: &EnvRef,
+    key: &str,
+    value: &str,
+) -> Result<String> {
+    let target = env_target_for(store, cfg, env)?;
+    let mut file = envfile::load(&target.path)?;
+    if !env.key.is_empty() && env.key != key {
+        file.unset(&env.key);
+    }
+    file.set(key, value)?;
+    let changes = envfile::save(&target.path, &file)?;
+    Ok(saved_message(&changes))
+}
+
+fn unset_env_var(store: &Store, cfg: &Config, env: &EnvRef) -> Result<String> {
+    let target = env_target_for(store, cfg, env)?;
+    let mut file = envfile::load(&target.path)?;
+    file.unset(&env.key);
+    let changes = envfile::save(&target.path, &file)?;
+    Ok(saved_message(&changes))
+}
+
+fn saved_message(changes: &envfile::Diff) -> String {
+    if changes.is_empty() {
+        "sin cambios".to_string()
+    } else {
+        format!("✓ guardado ({}) — A: aplicar", changes.summary())
+    }
+}
+
+fn rand_secret() -> String {
+    use rand::distr::{Alphanumeric, SampleString};
+    Alphanumeric.sample_string(&mut rand::rng(), 48)
+}
+
+/// Corre `hostingctl <args>` con la terminal real (fuera de la TUI) y devuelve
+/// un resumen para mostrar al volver. El último argumento es solo para la TUI.
+fn run_outside_tui(args: &[String]) -> String {
+    let args = &args[..args.len() - 1];
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => return format!("error: {e}"),
+    };
+    let output = std::process::Command::new(exe)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .output();
+    match output {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let first = text.lines().next().unwrap_or("").to_string();
+            if !out.status.success() {
+                format!("error: el editor terminó con {}", out.status)
+            } else if first.is_empty() || first == "sin cambios" {
+                "sin cambios".to_string()
+            } else {
+                // `<ruta>: + A ~ B`
+                let summary = first.split_once(": ").map(|(_, s)| s).unwrap_or(&first);
+                format!("✓ guardado ({summary}) — A: aplicar")
+            }
+        }
+        Err(e) => format!("error: {e}"),
+    }
+}
+
+/// Corre `hostingctl <args>` en segundo plano y muestra su salida línea a línea.
+fn spawn_cli_job(args: Vec<String>, title: String, ok: &str, fail: &str) -> Modal {
+    let (tx, rx) = mpsc::channel();
+    let (ok, fail) = (ok.to_string(), fail.to_string());
+    std::thread::spawn(move || {
+        let spawned = std::env::current_exe().and_then(|exe| {
+            std::process::Command::new(exe)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+        });
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = tx.send(JobEvent::Done {
+                    success: false,
+                    title: fail,
+                    lines: vec![format!("no se pudo ejecutar hostingctl: {e}")],
+                });
+                return;
+            }
+        };
+        let stderr = child.stderr.take();
+        let err_tx = tx.clone();
+        let err_thread = std::thread::spawn(move || {
+            if let Some(stderr) = stderr {
+                for line in BufReader::new(stderr).lines().map_while(|l| l.ok()) {
+                    let _ = err_tx.send(JobEvent::Line(line));
+                }
+            }
+        });
+        if let Some(stdout) = child.stdout.take() {
+            for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+                let _ = tx.send(JobEvent::Line(line));
+            }
+        }
+        let _ = err_thread.join();
+        let status = child.wait();
+        let success = status.as_ref().is_ok_and(|s| s.success());
+        let _ = tx.send(JobEvent::Done {
+            success,
+            title: if success { ok } else { fail },
+            lines: vec![
+                String::new(),
+                match status {
+                    Ok(s) => format!("exit status: {s}"),
+                    Err(e) => format!("error: {e}"),
+                },
+            ],
+        });
+    });
+    Modal::Job(JobModal {
+        title,
+        lines: Vec::new(),
+        done: false,
+        success: false,
+        rx,
+    })
 }
 
 fn set_modal_error(modal: &mut Modal, err: String) {
@@ -2675,10 +3157,28 @@ pub fn run(store: &Store, cfg: &Config) -> Result<()> {
                             Ok(())
                         }
                         Modal::Shell(_) => handle_shell_key(&mut state, key),
+                        Modal::Env(_) => handle_env_key(&mut state, key.code, store, cfg),
                     }
                 };
                 if let Err(e) = result {
                     state.status = format!("error: {e}");
+                }
+                if let Some(args) = state.editor_request.take() {
+                    disable_raw_mode()?;
+                    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+                    let outcome = run_outside_tui(&args);
+                    enable_raw_mode()?;
+                    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+                    terminal.clear()?;
+                    let env = decode_env_payload(&args[args.len() - 1]);
+                    state.show_env(
+                        store,
+                        cfg,
+                        &env.client,
+                        &env.slug,
+                        env.role.as_deref(),
+                        Some(outcome),
+                    );
                 }
             }
         }
@@ -2783,7 +3283,7 @@ fn draw_statusbar(frame: &mut Frame, state: &TuiState, area: Rect) {
             }
             ActiveTab::Apps => match state.app_focus {
                 AppFocus::Apps => {
-                    "  Tab: aliases   ↑↓: nav   a/e/d   w: wp   l: logs   s: shell   /: filtrar   c: caddy   r: refresh   q: quit"
+                    "  Tab: aliases   ↑↓: nav   a/e/d   v: variables   w: wp   l: logs   s: shell   /: filtrar   c: caddy   r: refresh   q: quit"
                 }
                 AppFocus::Aliases => {
                     "  Tab: apps   ↑↓: nav   a: add alias   d: delete alias   c: caddy   r: refresh   q: quit"
@@ -3600,7 +4100,171 @@ fn draw_modal(frame: &mut Frame, modal: &mut Modal, area: Rect) {
         Modal::Job(job) => draw_job_modal(frame, job, area),
         Modal::Logs(logs) => draw_logs_modal(frame, logs, area),
         Modal::Shell(shell) => draw_shell_modal(frame, shell, area),
+        Modal::Env(env) => draw_env_modal(frame, env, area),
     }
+}
+
+fn draw_env_modal(frame: &mut Frame, env: &mut EnvModal, area: Rect) {
+    let popup = centered_rect(94, area.height.saturating_sub(2).max(12), area);
+    frame.render_widget(Clear, popup);
+    let pending = env.sync.iter().any(|(ok, _)| !ok);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(
+            " Variables · {}/{} ",
+            env.app.client_slug, env.app.slug
+        ))
+        .border_style(Style::default().fg(if pending { Color::Yellow } else { Color::Cyan }));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let footer_len = (env.sync.len() + env.warnings.len()) as u16;
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(footer_len),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let mut tabs: Vec<Span> = Vec::new();
+    for (i, t) in env.targets.iter().enumerate() {
+        let style = if i == env.idx {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        tabs.push(Span::styled(format!(" {} ", t.label), style));
+        tabs.push(Span::raw(" "));
+    }
+    frame.render_widget(Paragraph::new(Line::from(tabs)), chunks[0]);
+    let target = env.target();
+    let exists = target.path.exists();
+    frame.render_widget(
+        Paragraph::new(format!(
+            " {}{}",
+            target.path.display(),
+            if exists {
+                ""
+            } else {
+                "  (no existe: se crea al guardar)"
+            }
+        ))
+        .style(Style::default().fg(Color::DarkGray)),
+        chunks[1],
+    );
+
+    let key_width = env
+        .vars
+        .iter()
+        .map(|(k, _)| k.len())
+        .max()
+        .unwrap_or(5)
+        .clamp(5, 40) as u16;
+    let rows: Vec<Row> = env
+        .vars
+        .iter()
+        .map(|(key, value)| {
+            let shown = if env.reveal {
+                value.clone()
+            } else {
+                envfile::masked(key, value)
+            };
+            let secret = envfile::is_secret(key, value);
+            Row::new(vec![
+                Cell::from(key.clone()).style(Style::default().fg(Color::White)),
+                Cell::from(shown).style(Style::default().fg(if secret {
+                    Color::Magenta
+                } else {
+                    Color::Gray
+                })),
+            ])
+        })
+        .collect();
+    let empty = rows.is_empty();
+    let table = Table::new(
+        rows,
+        [Constraint::Length(key_width + 2), Constraint::Min(10)],
+    )
+    .header(
+        Row::new(vec![
+            "Clave",
+            if env.reveal {
+                "Valor (visible)"
+            } else {
+                "Valor"
+            },
+        ])
+        .style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .row_highlight_style(
+        Style::default()
+            .bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    )
+    .highlight_symbol("▶ ");
+    frame.render_stateful_widget(table, chunks[2], &mut env.table);
+    if empty {
+        let hint = Rect {
+            y: chunks[2].y + 1,
+            height: 1,
+            ..chunks[2]
+        };
+        frame.render_widget(
+            Paragraph::new("  sin variables — a: agregar   E: abrir en editor")
+                .style(Style::default().fg(Color::DarkGray)),
+            hint,
+        );
+    }
+
+    let mut footer: Vec<Line> = env
+        .sync
+        .iter()
+        .map(|(ok, line)| {
+            Line::from(Span::styled(
+                format!(" {} {line}", if *ok { "✓" } else { "!" }),
+                Style::default().fg(if *ok { Color::Green } else { Color::Yellow }),
+            ))
+        })
+        .collect();
+    footer.extend(env.warnings.iter().map(|w| {
+        Line::from(Span::styled(
+            format!(" aviso: {w}"),
+            Style::default().fg(Color::Yellow),
+        ))
+    }));
+    frame.render_widget(Paragraph::new(footer), chunks[3]);
+    if let Some(message) = &env.message {
+        let color = if message.starts_with("error") {
+            Color::Red
+        } else {
+            Color::Green
+        };
+        frame.render_widget(
+            Paragraph::new(format!(" {message}")).style(Style::default().fg(color)),
+            chunks[4],
+        );
+    }
+    let hint = if env.targets.len() > 1 {
+        " ←→/Tab: archivo   ↑↓   a: agregar   e: editar   g: generar secreto   d: quitar   v: ver valores   E: $EDITOR   A: aplicar   Esc"
+    } else {
+        " ↑↓   a: agregar   e: editar   g: generar secreto   d: quitar   v: ver valores   E: $EDITOR   A: aplicar   Esc"
+    };
+    frame.render_widget(
+        Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
+        chunks[5],
+    );
 }
 
 fn draw_job_modal(frame: &mut Frame, job: &JobModal, area: Rect) {
@@ -4030,6 +4694,92 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env_modal(path: PathBuf) -> EnvModal {
+        let app = HostingApp {
+            id: "id".into(),
+            client_slug: "nubit".into(),
+            slug: "efact".into(),
+            domain: "efact.test".into(),
+            upstream: "nubit_efact_live:80".into(),
+            notes: None,
+            created_at: chrono::Utc::now(),
+        };
+        let mut modal = EnvModal {
+            app,
+            targets: vec![envfile::Target {
+                label: "app".into(),
+                role: None,
+                path,
+                containers: Vec::new(),
+                tasks: vec!["migrate".into()],
+            }],
+            idx: 0,
+            vars: Vec::new(),
+            warnings: Vec::new(),
+            table: TableState::default(),
+            reveal: false,
+            sync: Vec::new(),
+            message: None,
+        };
+        modal.reload_file();
+        modal
+    }
+
+    fn render(modal: &mut EnvModal) -> String {
+        let backend = ratatui::backend::TestBackend::new(140, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_env_modal(f, modal, f.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        buffer
+            .content()
+            .chunks(buffer.area.width as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn env_window_hides_secrets_until_revealed() {
+        let dir = std::env::temp_dir().join(format!("hostingctl-tui-env-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("nubit/efact.env");
+        let file = envfile::EnvFile::parse(
+            "APP_ENV=prod\nAPP_SECRET=supersecreto\nDATABASE_URL=mysql://u:clave1@db/efact\n",
+        )
+        .unwrap();
+        envfile::save(&path, &file).unwrap();
+
+        let mut modal = env_modal(path.clone());
+        let screen = render(&mut modal);
+        assert!(screen.contains("APP_ENV"));
+        assert!(screen.contains("prod"));
+        assert!(screen.contains("mysql://u:••••@db/efact"));
+        assert!(!screen.contains("supersecreto"));
+        assert!(!screen.contains("clave1"));
+        assert!(screen.contains("tarea migrate"));
+
+        modal.reveal = true;
+        let screen = render(&mut modal);
+        assert!(screen.contains("supersecreto"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn env_payload_round_trips_role_and_key() {
+        let modal = env_modal(PathBuf::from("/nonexistent/efact.env"));
+        let env = decode_env_payload(&modal.payload("APP_SECRET"));
+        assert_eq!(
+            (
+                env.client.as_str(),
+                env.slug.as_str(),
+                env.role,
+                env.key.as_str()
+            ),
+            ("nubit", "efact", None, "APP_SECRET")
+        );
+    }
 
     #[test]
     fn wp_provision_args_include_existing_mode_options() {
