@@ -4,6 +4,8 @@ on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]*"
+  # CI runs it on the tag it creates (reusable-version-tag): a tag pushed by CI triggers nothing.
+  workflow_dispatch:
 
 permissions:
   contents: write

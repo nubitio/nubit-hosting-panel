@@ -1,6 +1,12 @@
 name: CI
 
 on:
+  # Actions → CI on main with a version forces that release (blank = from the commits).
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Force a version tag such as v1.2.3 (blank = from the commits)
+        required: false
   push:
     branches: [main]
   pull_request:
@@ -13,6 +19,10 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # PR title (the squash subject) and every commit: the next version comes from them (the version job).
+  commits:
+    uses: nubitio/.github/.github/workflows/reusable-conventional-commits.yml@main
+
   test:
     name: fmt / clippy / test
     runs-on: ubuntu-latest
@@ -35,3 +45,18 @@ jobs:
 
       - name: Test
         run: cargo test
+
+  # Last job on main once everything passed: a feat/fix/perf/revert since the last tag creates the next SemVer tag and
+  # runs release.yml on it (org reusable-version-tag). Nobody tags by hand.
+  version:
+    needs: [commits, test]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    uses: nubitio/.github/.github/workflows/reusable-version-tag.yml@main
+    permissions:
+      contents: write
+      actions: write
+    with:
+      ref: ${{ github.sha }}
+      version: ${{ inputs.version }}
+      workflow: release.yml
+      runner_provider: github
