@@ -1774,6 +1774,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "mysql",
+ "percent-encoding",
  "portable-pty",
  "rand 0.9.4",
  "ratatui",

@@ -486,7 +486,7 @@ fn backup_app_databases(cfg: &Config, store: &Store, app: &App) -> Result<()> {
             continue;
         }
         let server = store.db_server(&grant.server_name)?;
-        let path = backup::backup(cfg, &server, &grant.db_name, &cfg.backup_dir)
+        let path = backup::backup(cfg, &server, &grant.db_name, &cfg.backups_root())
             .wrap_err_with(|| format!("backup de {} falló", grant.db_name))?;
         println!("  {} -> {}", grant.db_name, path.display());
     }

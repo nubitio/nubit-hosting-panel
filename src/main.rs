@@ -1691,7 +1691,7 @@ fn main() -> Result<()> {
                 out,
                 no_pre_backup,
             } => {
-                let out_dir = out.unwrap_or_else(|| cfg.backup_dir.clone());
+                let out_dir = out.unwrap_or_else(|| cfg.backups_root());
                 let server = store.db_server(&server)?;
                 let dump =
                     backup::latest_backup(&out_dir, &server.name, &database)?.ok_or_else(|| {
@@ -1735,7 +1735,7 @@ fn main() -> Result<()> {
                 retention,
                 keep,
             } => {
-                let out_dir = out.unwrap_or_else(|| cfg.backup_dir.clone());
+                let out_dir = out.unwrap_or_else(|| cfg.backups_root());
                 let grants = store.list_database_grants()?;
                 let mut seen = std::collections::HashSet::new();
                 let mut ok = 0usize;
@@ -1782,7 +1782,7 @@ fn main() -> Result<()> {
                 out,
                 binary,
             } => {
-                let out_dir = out.unwrap_or_else(|| cfg.backup_dir.clone());
+                let out_dir = out.unwrap_or_else(|| cfg.backups_root());
                 schedule::install(&schedule, &out_dir, &binary)?;
                 println!("✓ timer instalado: hostingctl-backup.timer ({})", schedule);
                 println!("  logs:   journalctl -u hostingctl-backup.service");
@@ -2336,15 +2336,18 @@ fn app_health(cfg: &Config, store: &Store, app: &HostingApp) -> Result<Vec<Healt
                         ),
                     });
                     checks.push(
-                        match backup::latest_backup(&cfg.backup_dir, &server.name, &grant.db_name)?
-                        {
+                        match backup::latest_backup(
+                            &cfg.backups_root(),
+                            &server.name,
+                            &grant.db_name,
+                        )? {
                             Some(path) => HealthCheck::ok(
                                 format!("backup {}", grant.db_name),
                                 path.display().to_string(),
                             ),
                             None => HealthCheck::fail(
                                 format!("backup {}", grant.db_name),
-                                format!("sin backup en {}", cfg.backup_dir.display()),
+                                format!("sin backup en {}", cfg.backups_root().display()),
                             ),
                         },
                     );

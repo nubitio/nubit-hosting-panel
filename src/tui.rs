@@ -733,7 +733,7 @@ impl TuiState {
             aliases: store.list_domain_aliases()?,
             db_servers: store.list_db_servers()?,
             grants: store.list_database_grants()?,
-            backups: scan_backups(&cfg.backup_dir),
+            backups: scan_backups(&cfg.backups_root()),
             ssh_users: store.list_ssh_users()?,
             ssh_keys: store.list_ssh_keys()?,
             doctor_checks,
@@ -771,7 +771,7 @@ impl TuiState {
         self.aliases = store.list_domain_aliases()?;
         self.db_servers = store.list_db_servers()?;
         self.grants = store.list_database_grants()?;
-        self.backups = scan_backups(&cfg.backup_dir);
+        self.backups = scan_backups(&cfg.backups_root());
         self.ssh_users = store.list_ssh_users()?;
         self.ssh_keys = store.list_ssh_keys()?;
         self.stacks = store.list_stacks()?;
@@ -2448,7 +2448,7 @@ fn try_submit(state: &mut TuiState, store: &Store, cfg: &Config) -> Result<()> {
         }
         FormKind::Backup => match store.db_server(&data[0]) {
             Err(e) => set_modal_error(&mut state.modal, format!("server no encontrado: {e}")),
-            Ok(server) => match backup::backup(cfg, &server, &data[1], &cfg.backup_dir) {
+            Ok(server) => match backup::backup(cfg, &server, &data[1], &cfg.backups_root()) {
                 Ok(path) => {
                     state.modal = Modal::None;
                     state.reload(store, cfg)?;
@@ -2793,7 +2793,7 @@ fn try_confirm(state: &mut TuiState, store: &Store, cfg: &Config) -> Result<()> 
         },
         ConfirmKind::RestoreBackup => {
             let path = std::path::Path::new(&payload);
-            let rel = path.strip_prefix(&cfg.backup_dir).unwrap_or(path);
+            let rel = path.strip_prefix(cfg.backups_root()).unwrap_or(path);
             let mut parts = rel.components();
             let server_name = parts
                 .next()

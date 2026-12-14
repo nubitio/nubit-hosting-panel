@@ -30,8 +30,8 @@ async fn connect(url: &str) -> Result<MssqlClient> {
     let parsed = Url::parse(url)?;
     let host = parsed.host_str().unwrap_or("localhost").to_string();
     let port = parsed.port().unwrap_or(1433);
-    let user = parsed.username().to_string();
-    let pass = parsed.password().unwrap_or("").to_string();
+    let (user, pass) = crate::config::url_credentials(&parsed);
+    let pass = pass.unwrap_or_default();
 
     let mut config = TibConfig::new();
     config.host(&host);
