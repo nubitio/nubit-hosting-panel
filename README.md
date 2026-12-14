@@ -135,6 +135,8 @@ hostingctl db provision mariadb porteroseguro web \
 
 El password no se guarda. Se muestra una sola vez.
 
+Si la base o el usuario ya están registrados en ese server para otro cliente u otra app, `provision` (y `wp provision`) se niega en vez de reusarlos: `foo-bar`/`web` y `foo`/`bar-web` darían el mismo `foo_bar_web_prod`. Elige otro nombre con `--database`/`--username`.
+
 Reset/rotación de password:
 
 ```sh
@@ -308,6 +310,8 @@ hostingctl deploy key-delete gha-vinka --yes
 ```
 
 Tras cada deploy exitoso se borran las imágenes que la app desplegó antes, salvo las de los últimos 3 deploys exitosos de **cualquier** app (`deploy_keep_images` en la config; dev y prod pueden compartir repositorio) y cualquiera que use un contenedor del servidor. Las que no llegaron por un deploy las limpia `hostingctl image prune` (abajo).
+
+Si falla un worker después de que la web ya cambió de versión, el deploy queda como `partial`: la web sirve la imagen nueva, así que `redeploy` (`env apply`) la repite y `deploy rollback` vuelve al último deploy completo anterior.
 
 El rollback usa la copia local de la imagen si el registro pide credenciales; con un digest no necesita el registro. Ojo: un rollback restaura el código, no los datos. Si la versión nueva migró la base, usa el backup de `--backup-db` o escribe migraciones compatibles con la versión anterior.
 

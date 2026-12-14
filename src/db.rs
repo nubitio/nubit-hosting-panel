@@ -107,6 +107,7 @@ pub fn provision(
     let (default_db, default_user) = convention_names(client, app, env)?;
     let database = database.unwrap_or(&default_db).to_string();
     let username = username.unwrap_or(&default_user).to_string();
+    store.ensure_db_names_free(&server.name, client, Some(app), &database, &username)?;
 
     match server.kind.as_str() {
         "mariadb" | "mysql" => {

@@ -414,6 +414,7 @@ fn provision_database_without_app_link(
         );
     }
     let (database, username) = convention_names(client, app, "prod")?;
+    store.ensure_db_names_free(&server.name, client, None, &database, &username)?;
     let password = crate::generate_password();
 
     db::create_database(cfg, server, &database)?;
