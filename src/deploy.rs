@@ -1198,65 +1198,63 @@ fn remove_container(name: &str) -> Result<()> {
 // Lock por app
 // ---------------------------------------------------------------------------
 
-pub(crate) struct DeployLock(PathBuf);
+/// Lock por app con `flock` (`File::try_lock`): lo suelta el kernel cuando el
+/// proceso termina, aunque muera sin limpiar, y no depende de `kill -0`, que da
+/// EPERM con procesos de otro usuario y hacía pasar un deploy vivo por huérfano.
+/// El archivo se queda en disco: borrarlo dejaría a otro proceso bloqueando un
+/// inodo que ya nadie ve. Guarda el pid solo para los mensajes.
+pub(crate) struct DeployLock(#[allow(dead_code)] fs::File);
 
 impl DeployLock {
     pub(crate) fn acquire(dir: &Path, app_id: &str) -> Result<Self> {
         fs::create_dir_all(dir)?;
         let path = dir.join(format!("{app_id}.lock"));
-        for _ in 0..2 {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    writeln!(file, "{}", std::process::id())?;
-                    return Ok(Self(path));
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                let holder = fs::read_to_string(&path).unwrap_or_default();
+                let holder = holder.trim();
+                if holder.is_empty() {
+                    bail!("ya hay un deploy en curso para esta app");
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let holder = fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|raw| raw.trim().parse::<u32>().ok());
-                    if let Some(pid) = holder
-                        && process_alive(pid)
-                    {
-                        bail!("ya hay un deploy en curso para esta app (pid {pid})");
-                    }
-                    // Lock de un proceso que ya no existe.
-                    let _ = fs::remove_file(&path);
-                }
-                Err(err) => return Err(err.into()),
+                bail!("ya hay un deploy en curso para esta app (pid {holder})");
+            }
+            Err(fs::TryLockError::Error(err)) => {
+                return Err(eyre!("no se pudo tomar el lock {}: {err}", path.display()));
             }
         }
-        Err(eyre!("no se pudo tomar el lock {}", path.display()))
+        file.set_len(0)?;
+        writeln!(file, "{}", std::process::id())?;
+        Ok(Self(file))
     }
 }
 
-impl Drop for DeployLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-/// Pid de algún deploy en curso, si lo hay (locks con un proceso vivo).
+/// Pid de algún deploy en curso, si lo hay: un lock que otro proceso tiene tomado.
 pub fn active_deploy_pid(dir: &Path) -> Option<u32> {
     fs::read_dir(dir)
         .ok()?
         .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "lock"))
-        .filter_map(|entry| fs::read_to_string(entry.path()).ok())
-        .filter_map(|raw| raw.trim().parse::<u32>().ok())
-        .find(|pid| process_alive(*pid))
-}
-
-fn process_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "lock"))
+        .find_map(|path| {
+            let file = fs::File::open(&path).ok()?;
+            match file.try_lock_shared() {
+                Ok(()) => None,
+                Err(fs::TryLockError::WouldBlock) => Some(
+                    fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|raw| raw.trim().parse::<u32>().ok())
+                        .unwrap_or(0),
+                ),
+                Err(fs::TryLockError::Error(_)) => None,
+            }
+        })
 }
 
 struct TempDir(PathBuf);
@@ -1959,9 +1957,19 @@ mod tests {
         assert_eq!(active_deploy_pid(&dir), Some(std::process::id()));
         drop(_held);
 
-        // Un pid que no existe deja un lock huérfano que se recupera.
+        // Un archivo que quedó de un proceso muerto no bloquea: el kernel soltó su lock.
         fs::write(dir.join("app.lock"), "999999999\n").unwrap();
         assert!(DeployLock::acquire(&dir, "app").is_ok());
+        // El pid de otro usuario (aquí, 1) ya no cuenta: solo el flock decide.
+        fs::write(dir.join("app.lock"), "1\n").unwrap();
+        let held = DeployLock::acquire(&dir, "app").unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("app.lock")).unwrap().trim(),
+            std::process::id().to_string()
+        );
+        let err = DeployLock::acquire(&dir, "app").err().unwrap().to_string();
+        assert!(err.contains(&std::process::id().to_string()), "{err}");
+        drop(held);
         let _ = fs::remove_dir_all(dir);
     }
 

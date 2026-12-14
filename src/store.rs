@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use color_eyre::eyre::{Result, bail};
+use color_eyre::eyre::{Result, bail, eyre};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -493,12 +493,17 @@ impl Store {
     ) -> Result<App> {
         validate_slug(client_slug)?;
         validate_slug(slug)?;
+        let domain = normalize_domain(domain)?;
+        validate_upstream(upstream)?;
+        if domain_taken(self, &domain, None)? {
+            bail!("el dominio `{domain}` ya está en uso por otra app o alias");
+        }
         let client_id = self.client_id(client_slug)?;
         let app = App {
             id: Uuid::new_v4().to_string(),
             client_slug: client_slug.to_string(),
             slug: slug.to_string(),
-            domain: domain.to_string(),
+            domain,
             upstream: upstream.to_string(),
             notes: None,
             created_at: Utc::now(),
@@ -613,10 +618,12 @@ impl Store {
     pub fn import_app(&self, app: &App) -> Result<()> {
         validate_slug(&app.client_slug)?;
         validate_slug(&app.slug)?;
+        let domain = normalize_domain(&app.domain)?;
+        validate_upstream(&app.upstream)?;
         let client_id = self.client_id(&app.client_slug)?;
         self.conn.execute(
             "INSERT OR IGNORE INTO apps (id, client_id, slug, domain, upstream, notes, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![app.id, client_id, app.slug, app.domain, app.upstream, app.notes, app.created_at.to_rfc3339()],
+            params![app.id, client_id, app.slug, domain, app.upstream, app.notes, app.created_at.to_rfc3339()],
         )?;
         Ok(())
     }
@@ -643,9 +650,10 @@ impl Store {
     }
 
     pub fn import_domain_alias(&self, alias: &DomainAlias) -> Result<()> {
+        let domain = normalize_domain(&alias.domain)?;
         self.conn.execute(
             "INSERT OR IGNORE INTO domain_aliases (id, app_id, domain, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![alias.id, alias.app_id, alias.domain, alias.created_at.to_rfc3339()],
+            params![alias.id, alias.app_id, domain, alias.created_at.to_rfc3339()],
         )?;
         Ok(())
     }
@@ -763,6 +771,11 @@ impl Store {
     ) -> Result<()> {
         validate_slug(client_slug)?;
         validate_slug(slug)?;
+        let domain = normalize_domain(domain)?;
+        validate_upstream(upstream)?;
+        if domain_taken(self, &domain, Some(id))? {
+            bail!("el dominio `{domain}` ya está en uso por otra app o alias");
+        }
         let client_id = self.client_id(client_slug)?;
         let changed = self.conn.execute(
             "UPDATE apps SET client_id = ?1, slug = ?2, domain = ?3, upstream = ?4, notes = ?5 WHERE id = ?6",
@@ -942,13 +955,14 @@ impl Store {
     }
 
     pub fn add_domain_alias(&self, app_id: &str, domain: &str) -> Result<DomainAlias> {
-        if domain.trim().is_empty() {
-            bail!("el dominio no puede estar vacío");
+        let domain = normalize_domain(domain)?;
+        if domain_taken(self, &domain, None)? {
+            bail!("el dominio `{domain}` ya está en uso por otra app o alias");
         }
         let alias = DomainAlias {
             id: Uuid::new_v4().to_string(),
             app_id: app_id.to_string(),
-            domain: domain.trim().to_string(),
+            domain,
             created_at: Utc::now(),
         };
         self.conn.execute(
@@ -1275,6 +1289,7 @@ impl Store {
     }
 
     pub fn set_app_upstream(&self, app_id: &str, upstream: &str) -> Result<()> {
+        validate_upstream(upstream)?;
         let changed = self.conn.execute(
             "UPDATE apps SET upstream = ?1 WHERE id = ?2",
             params![upstream, app_id],
@@ -1372,6 +1387,96 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// Valida una dirección de sitio y deja el host en minúsculas: va tal cual al
+/// Caddyfile, así que un espacio, `{` o un salto de línea romperían (o
+/// inyectarían) la config de todos los sitios. Forma: `[http(s)://]host[:puerto][/ruta]`,
+/// con `*.` al inicio para comodines. Los dominios con tildes van en punycode (`xn--`).
+pub fn normalize_domain(value: &str) -> Result<String> {
+    let invalid = || {
+        eyre!(
+            "dominio inválido `{value}`; usa [https://]host[:puerto][/ruta] con a-z, 0-9, - y . (tildes en punycode xn--)"
+        )
+    };
+    let raw = value.trim();
+    let lower = raw.to_ascii_lowercase();
+    let (scheme, rest) = if lower.starts_with("https://") {
+        ("https://", &raw["https://".len()..])
+    } else if lower.starts_with("http://") {
+        ("http://", &raw["http://".len()..])
+    } else {
+        ("", raw)
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(port) = port
+        && (port.is_empty() || port.len() > 5 || !port.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Err(invalid());
+    }
+    let host = host.to_ascii_lowercase();
+    let labels = host.strip_prefix("*.").unwrap_or(&host);
+    let host_ok = !labels.is_empty()
+        && host.len() <= 253
+        && labels.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        });
+    let path_ok = path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.' | '~' | '%'));
+    if !host_ok || !path_ok {
+        return Err(invalid());
+    }
+    let port = port.map(|p| format!(":{p}")).unwrap_or_default();
+    Ok(format!("{scheme}{host}{port}{path}"))
+}
+
+/// Destino de `reverse_proxy`: `host:puerto`, `[ipv6]:puerto` o una URL
+/// `http(s)://host[:puerto]`. Como el dominio, va sin escapar al Caddyfile.
+pub fn validate_upstream(value: &str) -> Result<()> {
+    let rest = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+        .unwrap_or(value);
+    let ok = !rest.is_empty()
+        && value.len() <= 255
+        && !rest.contains('/')
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'));
+    if !ok {
+        bail!("upstream inválido `{value}`; usa host:puerto o http(s)://host[:puerto]");
+    }
+    Ok(())
+}
+
+/// Caddy no acepta dos sitios con la misma dirección: un dominio no puede ser a la
+/// vez el de una app y alias de otra (ni repetirse con otras mayúsculas).
+fn domain_taken(store: &Store, domain: &str, except_app: Option<&str>) -> Result<bool> {
+    let apps: i64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM apps WHERE lower(domain) = ?1 AND id IS NOT ?2",
+        params![domain, except_app],
+        |r| r.get(0),
+    )?;
+    let aliases: i64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM domain_aliases WHERE lower(domain) = ?1",
+        params![domain],
+        |r| r.get(0),
+    )?;
+    Ok(apps + aliases > 0)
 }
 
 pub fn validate_slug(value: &str) -> Result<()> {
@@ -1510,6 +1615,86 @@ mod tests {
         assert_eq!(grant.client_slug, "target");
         assert_eq!(grant.app_slug.as_deref(), Some("web"));
         assert_eq!(grant.env, "staging");
+    }
+
+    #[test]
+    fn domains_are_validated_and_lowercased() {
+        for (input, expected) in [
+            ("Example.COM", "example.com"),
+            ("  www.example.com ", "www.example.com"),
+            ("nubit.io/vinka", "nubit.io/vinka"),
+            ("app.illari.pe/", "app.illari.pe/"),
+            ("*.efact.app/", "*.efact.app/"),
+            (
+                "HTTP://Example.com:8080/Ruta",
+                "http://example.com:8080/Ruta",
+            ),
+            ("xn--caf-dma.pe", "xn--caf-dma.pe"),
+        ] {
+            assert_eq!(normalize_domain(input).unwrap(), expected, "{input}");
+        }
+        for bad in [
+            "",
+            "a.com b.com",
+            "a.com {\n respond 1\n}",
+            "a.com\nevil.com",
+            "a.com#x",
+            "-a.com",
+            "a..com",
+            "café.pe",
+            "a.com:",
+            "a.com:99999x",
+            "*.",
+        ] {
+            assert!(normalize_domain(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn upstreams_are_validated() {
+        for ok in [
+            "web:80",
+            "nubit_vinka_live:80",
+            "https://api.example.com",
+            "[::1]:8080",
+        ] {
+            validate_upstream(ok).unwrap();
+        }
+        for bad in ["", "web:80 evil:80", "web:80\n}", "http://x/path", "a{b}"] {
+            assert!(validate_upstream(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_domain_is_unique_across_apps_and_aliases_ignoring_case() {
+        let store = Store::open(&tempfile()).unwrap();
+        store.add_client("c", "C", None).unwrap();
+        let web = store
+            .add_app("c", "web", "Web.Example.com", "web:80")
+            .unwrap();
+        assert_eq!(web.domain, "web.example.com");
+        assert!(
+            store
+                .add_app("c", "dup", "WEB.example.com", "dup:80")
+                .is_err()
+        );
+        store
+            .add_domain_alias(&web.id, "WWW.web.example.com")
+            .unwrap();
+        assert!(
+            store
+                .add_domain_alias(&web.id, "www.web.example.com")
+                .is_err()
+        );
+        assert!(
+            store
+                .add_app("c", "other", "www.web.example.com", "o:80")
+                .is_err()
+        );
+        // Editar la app conservando su propio dominio sigue funcionando.
+        store
+            .update_app(&web.id, "c", "web", "web.example.com", "web:8080", None)
+            .unwrap();
     }
 
     #[test]

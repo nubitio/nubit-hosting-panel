@@ -13,7 +13,8 @@
 - Export/import JSON de metadata del panel sin secretos.
 - Caddy en archivo gestionado separado: `hostingctl.caddy`.
 - `caddy bootstrap` para agregar `import hostingctl.caddy` al inicio del Caddyfile principal (los snippets deben definirse antes del sitio que los importa).
-- `caddy apply` con backup y validación antes de reload.
+- `caddy apply` con backup y validación antes de reload. Guarda las últimas 20 copias `hostingctl.backup-<fecha>` (las copias con otro nombre no las toca) y no copia si la config no cambió.
+- Dominios y upstreams se validan antes de llegar al Caddyfile: `[https://]host[:puerto][/ruta]` (tildes en punycode `xn--`) y `host:puerto` o `http(s)://host[:puerto]`. El host se guarda en minúsculas y un dominio no puede repetirse entre apps y alias.
 - Cada sitio reintenta el upstream hasta 15 s (reinicios cortos no dan 502) y, si sigue caído, muestra una página "Estamos actualizando el sitio" (JSON si el cliente pide `application/json`), manteniendo el status 502/503/504.
 - Cada sitio deja log de acceso en JSON en `/data/logs/access.log` (volumen de datos de Caddy), rotado a 100 MiB (comprimido al rotar) y guardado 90 días. Un sitio sin interés para investigar incidentes, como la telemetría de `ingest.nubit.io`, puede quedar fuera no importándolo. Caddy solo registra los sitios con `log`, así que los sitios escritos a mano en el Caddyfile deben llevar `import hostingctl_access_log`; un sitio sin él no deja rastro.
 - DB servers sin secretos en SQLite.
@@ -187,7 +188,7 @@ La credencial va en la URL con los caracteres especiales codificados (`@` → `%
 
 Caddy apunta siempre a `<cliente>_<app>_live`, así un deploy no recarga Caddy: una recarga corta los handshakes TLS en curso en ese instante, en todos los sitios del servidor. Solo el primer deploy de una app (o el que la trae de otro upstream) cambia su upstream y recarga una vez. Mientras se apaga la versión anterior el alias resuelve a las dos; una conexión que la anterior rechaza pasa a la nueva, y Caddy reintenta 15 s. `app health`, `logs` y la TUI resuelven el alias al color que corre.
 
-Si algo falla antes del paso 5, el contenedor nuevo se elimina, la versión anterior sigue sirviendo y el comando termina con error (el job de CI queda en rojo). Hay un lock por app: dos deploys simultáneos de la misma app no se pisan.
+Si algo falla antes del paso 5, el contenedor nuevo se elimina, la versión anterior sigue sirviendo y el comando termina con error (el job de CI queda en rojo). Hay un lock por app (`flock` sobre `<data_dir>/locks/<app>.lock`): dos deploys simultáneos de la misma app no se pisan, y si un deploy muere el kernel suelta el lock solo.
 
 ### Configurar una app
 

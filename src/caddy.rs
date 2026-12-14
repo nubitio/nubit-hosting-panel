@@ -217,7 +217,8 @@ pub fn apply(cfg: &Config, apps: &[App], aliases: &[DomainAlias], reload: bool) 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    if path.exists() {
+    // Sin cambios no hace falta otra copia idéntica.
+    if path.exists() && previous.as_deref() != Some(next.as_str()) {
         backup(path)?;
     }
 
@@ -261,13 +262,47 @@ fn run_command(command: Option<&str>, missing: &str, failed: &str) -> Result<()>
     Ok(())
 }
 
+/// Copias que se conservan de cada archivo de Caddy que escribe hostingctl.
+const KEEP_BACKUPS: usize = 20;
+
 fn backup(path: &std::path::Path) -> Result<()> {
     let backup = path.with_extension(format!(
         "backup-{}",
         chrono::Utc::now().format("%Y%m%d%H%M%S")
     ));
     fs::copy(path, &backup).wrap_err_with(|| format!("creando backup {}", backup.display()))?;
+    if let Err(err) = prune_backups(path, KEEP_BACKUPS) {
+        eprintln!("aviso: no se pudieron limpiar backups de Caddy: {err:#}");
+    }
     Ok(())
+}
+
+/// Borra las copias `<archivo>.backup-AAAAMMDDhhmmss` más viejas que las `keep`
+/// últimas. Solo toca ese formato exacto: las copias hechas a mano se quedan.
+fn prune_backups(path: &std::path::Path, keep: usize) -> Result<Vec<std::path::PathBuf>> {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem().and_then(|s| s.to_str())) else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{stem}.backup-");
+    let mut backups: Vec<std::path::PathBuf> = fs::read_dir(dir)?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|candidate| {
+            candidate
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(&prefix))
+                .is_some_and(|stamp| stamp.len() == 14 && stamp.chars().all(|c| c.is_ascii_digit()))
+        })
+        .collect();
+    // El sello AAAAMMDDhhmmss ordena igual como texto que como fecha.
+    backups.sort();
+    let excess = backups.len().saturating_sub(keep.max(1));
+    let removed: Vec<_> = backups.into_iter().take(excess).collect();
+    for old in &removed {
+        fs::remove_file(old).wrap_err_with(|| format!("borrando {}", old.display()))?;
+    }
+    Ok(removed)
 }
 
 fn import_target(cfg: &Config) -> String {
@@ -283,6 +318,49 @@ mod tests {
     use super::*;
     use crate::store::{App, DomainAlias};
     use chrono::Utc;
+
+    #[test]
+    fn prune_keeps_the_newest_own_backups_and_ignores_others() {
+        let dir = std::env::temp_dir().join(format!("hostingctl-caddy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let managed = dir.join("hostingctl.caddy");
+        fs::write(&managed, "x").unwrap();
+        for stamp in [
+            "20261201000000",
+            "20261202000000",
+            "20261203000000",
+            "20261204000000",
+        ] {
+            fs::write(dir.join(format!("hostingctl.backup-{stamp}")), "x").unwrap();
+        }
+        let foreign = [
+            "Caddyfile.backup-20261101000000",
+            "hostingctl.backup-20261112T110922Z",
+            "hostingctl.backup-manual",
+        ];
+        for name in foreign {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+
+        let removed = prune_backups(&managed, 2).unwrap();
+        let names: Vec<_> = removed
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "hostingctl.backup-20261201000000",
+                "hostingctl.backup-20261202000000"
+            ]
+        );
+        assert!(dir.join("hostingctl.backup-20261204000000").exists());
+        assert!(managed.exists());
+        for name in foreign {
+            assert!(dir.join(name).exists(), "{name}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn render_block_contains_app_proxy() {
