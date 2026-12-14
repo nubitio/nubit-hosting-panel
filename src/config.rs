@@ -2,6 +2,7 @@ use std::{collections::HashMap, fs, path::PathBuf};
 
 use color_eyre::eyre::{Context, Result, eyre};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -110,6 +111,17 @@ impl Config {
         Ok(())
     }
 
+    /// Carpeta de backups. Una ruta relativa cuelga de `data_dir`, no del directorio
+    /// desde el que se corre el comando: así el backup previo a un deploy, el de un
+    /// timer y el de la TUI caen en el mismo lugar y `app health` los encuentra.
+    pub fn backups_root(&self) -> PathBuf {
+        if self.backup_dir.is_absolute() {
+            self.backup_dir.clone()
+        } else {
+            self.data_dir.join(&self.backup_dir)
+        }
+    }
+
     pub fn db_path(&self) -> PathBuf {
         self.data_dir.join("hostingctl.sqlite3")
     }
@@ -120,6 +132,18 @@ impl Config {
             .ok()
             .or_else(|| self.db_servers.get(server_name).map(|s| s.url.clone()))
     }
+}
+
+/// Usuario y contraseña de una URL de conexión, decodificados: `Url` los devuelve
+/// tal como están escritos (`p%40ss`), y una contraseña con `@`, `#`, `/` o `%`
+/// tiene que ir codificada en la URL.
+pub fn url_credentials(url: &Url) -> (String, Option<String>) {
+    let decode = |raw: &str| {
+        percent_encoding::percent_decode_str(raw)
+            .decode_utf8_lossy()
+            .into_owned()
+    };
+    (decode(url.username()), url.password().map(decode))
 }
 
 fn default_sqlcmd_path() -> String {
@@ -173,4 +197,32 @@ fn env_key(value: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_credentials_are_percent_decoded() {
+        let url = Url::parse("mysql://ro%40ot:p%40ss%23w%2Fo%25rd@127.0.0.1:3306").unwrap();
+        let (user, password) = url_credentials(&url);
+        assert_eq!(user, "ro@ot");
+        assert_eq!(password.as_deref(), Some("p@ss#w/o%rd"));
+        let plain = Url::parse("mysql://root@127.0.0.1").unwrap();
+        assert_eq!(url_credentials(&plain), ("root".to_string(), None));
+    }
+
+    #[test]
+    fn relative_backup_dir_hangs_from_data_dir() {
+        let mut cfg = Config::default().unwrap();
+        cfg.data_dir = PathBuf::from("/var/lib/hostingctl");
+        cfg.backup_dir = PathBuf::from("./backups");
+        assert_eq!(
+            cfg.backups_root(),
+            PathBuf::from("/var/lib/hostingctl/./backups")
+        );
+        cfg.backup_dir = PathBuf::from("/opt/backups/hostingctl");
+        assert_eq!(cfg.backups_root(), PathBuf::from("/opt/backups/hostingctl"));
+    }
 }

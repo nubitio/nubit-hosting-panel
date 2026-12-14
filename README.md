@@ -166,8 +166,12 @@ hostingctl db restore-latest mariadb porteroseguro_web_prod --yes
 El backup genera `.sql.gz` en:
 
 ```txt
-./backups/{server}/{database}/{timestamp}.sql.gz
+<backup_dir>/{server}/{database}/{timestamp}.sql.gz
 ```
+
+`backup_dir` (en `config.toml`, por defecto `./backups`) cuelga de `data_dir` si es relativo, no del directorio desde el que se corre el comando. `--keep` y `--retention` nunca borran el backup más reciente de una base.
+
+La credencial va en la URL con los caracteres especiales codificados (`@` → `%40`, `#` → `%23`, `/` → `%2F`, `%` → `%25`). La contraseña llega a `mariadb-dump` y `sqlcmd` por el entorno de `docker exec`, no en sus argumentos, así no aparece en `ps`.
 
 ## Deploys desde CI
 

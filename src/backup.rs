@@ -104,7 +104,9 @@ pub fn prune_backups(
     let cutoff = retention_days.and_then(|days| {
         SystemTime::now().checked_sub(Duration::from_secs(days.saturating_mul(24 * 60 * 60)))
     });
-    let keep = keep.unwrap_or(0);
+    // El más reciente de cada base nunca se borra: `--keep 0` o una retención más
+    // corta que el intervalo entre backups dejarían la base sin ninguno.
+    let keep = keep.unwrap_or(0).max(1);
     let mut removed = Vec::new();
 
     for (_, mut files) in groups {
@@ -165,12 +167,23 @@ fn mariadb_backup(
         .take()
         .ok_or_else(|| eyre!("no se pudo leer stdout de mariadb-dump"))?;
     let mut reader = std::io::BufReader::new(stdout);
-    let file = File::create(&target).wrap_err_with(|| format!("creando {}", target.display()))?;
-    let mut encoder = GzEncoder::new(file, Compression::default());
-    std::io::copy(&mut reader, &mut encoder)?;
-    encoder.finish()?;
-
+    let written = File::create(&target)
+        .wrap_err_with(|| format!("creando {}", target.display()))
+        .and_then(|file| {
+            let mut encoder = GzEncoder::new(file, Compression::default());
+            std::io::copy(&mut reader, &mut encoder)?;
+            encoder.finish()?.sync_all()?;
+            Ok(())
+        });
+    if written.is_err() {
+        // Sin esto el dump queda corriendo y bloqueado escribiendo a un pipe sin lector.
+        let _ = child.kill();
+    }
     let status = child.wait()?;
+    if let Err(err) = written {
+        let _ = fs::remove_file(&target);
+        return Err(err.wrap_err(format!("escribiendo el backup de `{database}`")));
+    }
     if !status.success() {
         let _ = fs::remove_file(&target);
         bail!("mariadb-dump falló para `{}`", database);
@@ -229,7 +242,7 @@ fn mariadb_restore(
     println!(
         "[db-import] comando: docker exec -i{} {} mariadb -u {} {} < {}",
         if creds.password.is_some() {
-            " -e MYSQL_PWD=<redacted>"
+            " -e MYSQL_PWD"
         } else {
             ""
         },
@@ -335,8 +348,8 @@ fn mssql_backup(
     ensure_identifier(database)?;
     let url = mssql::get_url(cfg, server)?;
     let parsed = Url::parse(&url)?;
-    let sa_user = parsed.username().to_string();
-    let sa_pass = parsed.password().unwrap_or("").to_string();
+    let (sa_user, sa_pass) = crate::config::url_credentials(&parsed);
+    let sa_pass = sa_pass.unwrap_or_default();
 
     let target_dir = out_dir.join(&server.name).join(database);
     fs::create_dir_all(&target_dir)?;
@@ -349,8 +362,10 @@ fn mssql_backup(
     // Execute BACKUP DATABASE inside container
     let status = Command::new("docker")
         .arg("exec")
+        // Solo el nombre: docker toma el valor del entorno, así no queda en `ps`.
+        .env("SQLCMDPASSWORD", &sa_pass)
         .arg("-e")
-        .arg(format!("SQLCMDPASSWORD={sa_pass}"))
+        .arg("SQLCMDPASSWORD")
         .arg(&server.name)
         .arg(sqlcmd)
         .arg("-S")
@@ -398,8 +413,8 @@ fn mssql_restore(cfg: &Config, server: &DbServer, database: &str, dump_path: &Pa
 
     let url = mssql::get_url(cfg, server)?;
     let parsed = Url::parse(&url)?;
-    let sa_user = parsed.username().to_string();
-    let sa_pass = parsed.password().unwrap_or("").to_string();
+    let (sa_user, sa_pass) = crate::config::url_credentials(&parsed);
+    let sa_pass = sa_pass.unwrap_or_default();
 
     let sqlcmd = &cfg.mssql_sqlcmd_path;
     let container_path = format!("/tmp/hctl_restore_{database}.bak");
@@ -418,8 +433,10 @@ fn mssql_restore(cfg: &Config, server: &DbServer, database: &str, dump_path: &Pa
     // Execute RESTORE DATABASE
     let status = Command::new("docker")
         .arg("exec")
+        // Solo el nombre: docker toma el valor del entorno, así no queda en `ps`.
+        .env("SQLCMDPASSWORD", &sa_pass)
         .arg("-e")
-        .arg(format!("SQLCMDPASSWORD={sa_pass}"))
+        .arg("SQLCMDPASSWORD")
         .arg(&server.name)
         .arg(sqlcmd)
         .arg("-S")
@@ -631,9 +648,7 @@ fn backup_modified(path: &Path) -> Result<SystemTime> {
 fn docker_exec_base(server: &DbServer, password: Option<&str>, env_var: &str) -> Command {
     let mut cmd = Command::new("docker");
     cmd.arg("exec");
-    if let Some(pw) = password {
-        cmd.arg("-e").arg(format!("{env_var}={pw}"));
-    }
+    pass_secret_env(&mut cmd, password, env_var);
     cmd.arg(&server.name);
     cmd
 }
@@ -645,11 +660,18 @@ fn docker_exec_interactive_base(
 ) -> Command {
     let mut cmd = Command::new("docker");
     cmd.arg("exec").arg("-i");
-    if let Some(pw) = password {
-        cmd.arg("-e").arg(format!("{env_var}={pw}"));
-    }
+    pass_secret_env(&mut cmd, password, env_var);
     cmd.arg(&server.name);
     cmd
+}
+
+/// Pasa el secreto al contenedor por el entorno de `docker`, no en sus argumentos:
+/// `-e VAR=valor` lo deja visible en `ps` para cualquier usuario del servidor
+/// mientras dura el backup; con `-e VAR` docker lo toma de su propio entorno.
+fn pass_secret_env(cmd: &mut Command, secret: Option<&str>, env_var: &str) {
+    if let Some(secret) = secret {
+        cmd.env(env_var, secret).arg("-e").arg(env_var);
+    }
 }
 
 fn mariadb_creds(cfg: &Config, server: &DbServer) -> Result<DbCreds> {
@@ -660,11 +682,8 @@ fn mariadb_creds(cfg: &Config, server: &DbServer) -> Result<DbCreds> {
             server.name.to_ascii_uppercase().replace('-', "_")
         )
     })?;
-    let parsed = Url::parse(&url)?;
-    Ok(DbCreds {
-        username: parsed.username().to_string(),
-        password: parsed.password().map(str::to_string),
-    })
+    let (username, password) = crate::config::url_credentials(&Url::parse(&url)?);
+    Ok(DbCreds { username, password })
 }
 
 #[cfg(test)]
@@ -703,6 +722,42 @@ mod tests {
         let latest = latest_backup(&root, "mariadb", "app_db").unwrap().unwrap();
         assert_eq!(latest.file_name().unwrap(), "20260102-010101.sql.gz");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prune_never_removes_the_newest_backup_of_a_database() {
+        let root = std::env::temp_dir().join(format!("hostingctl-test-{}", uuid::Uuid::new_v4()));
+        let db_dir = root.join("mariadb").join("app_db");
+        fs::create_dir_all(&db_dir).unwrap();
+        fs::write(db_dir.join("a.sql.gz"), "a").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(db_dir.join("b.sql.gz"), "b").unwrap();
+
+        // `--keep 0` sin retención borraba todo, incluido el backup recién hecho.
+        let removed = prune_backups(&root, Some(0), None).unwrap();
+        assert_eq!(removed, vec![db_dir.join("a.sql.gz")]);
+        assert!(db_dir.join("b.sql.gz").exists());
+        // Una retención de 0 días tampoco deja la base sin backup.
+        assert!(prune_backups(&root, None, Some(0)).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn secrets_go_to_docker_by_environment_not_arguments() {
+        let mut cmd = Command::new("docker");
+        cmd.arg("exec");
+        pass_secret_env(&mut cmd, Some("s3cret"), "MYSQL_PWD");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args, vec!["exec", "-e", "MYSQL_PWD"]);
+        assert!(!args.iter().any(|a| a.contains("s3cret")));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert_eq!(
+            envs,
+            vec![(
+                std::ffi::OsStr::new("MYSQL_PWD"),
+                Some(std::ffi::OsStr::new("s3cret"))
+            )]
+        );
     }
 
     #[test]
