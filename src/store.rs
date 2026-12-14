@@ -672,6 +672,44 @@ impl Store {
         )
     }
 
+    /// Antes de crear una base o un usuario, comprueba que nadie más los tenga registrados en
+    /// este server. Los nombres de convención pueden coincidir entre clientes (`foo-bar`/`web`
+    /// y `foo`/`bar-web` dan ambos `foo_bar_web_prod`) y el `CREATE ... IF NOT EXISTS` le
+    /// entregaría al segundo la base del primero.
+    pub fn ensure_db_names_free(
+        &self,
+        server_name: &str,
+        client_slug: &str,
+        app_slug: Option<&str>,
+        db_name: &str,
+        username: &str,
+    ) -> Result<()> {
+        for grant in self.list_database_grants()? {
+            if grant.server_name != server_name {
+                continue;
+            }
+            let what = if grant.db_name == db_name {
+                format!("la base `{db_name}`")
+            } else if grant.username == username {
+                format!("el usuario `{username}`")
+            } else {
+                continue;
+            };
+            let other_app = match (app_slug, grant.app_slug.as_deref()) {
+                (Some(mine), Some(theirs)) => mine != theirs,
+                _ => false,
+            };
+            if grant.client_slug != client_slug || other_app {
+                bail!(
+                    "{what} en `{server_name}` ya pertenece a {}/{}; usa --database/--username con otro nombre",
+                    grant.client_slug,
+                    grant.app_slug.as_deref().unwrap_or("-"),
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_grant(
         &self,
@@ -1472,6 +1510,47 @@ mod tests {
         assert_eq!(grant.client_slug, "target");
         assert_eq!(grant.app_slug.as_deref(), Some("web"));
         assert_eq!(grant.env, "staging");
+    }
+
+    #[test]
+    fn colliding_convention_names_of_another_client_are_refused() {
+        let store = Store::open(&tempfile()).unwrap();
+        store.add_client("foo-bar", "A", None).unwrap();
+        store.add_client("foo", "B", None).unwrap();
+        store.add_app("foo-bar", "web", "a.test", "a:80").unwrap();
+        store.add_app("foo", "bar-web", "b.test", "b:80").unwrap();
+        let server = store
+            .add_db_server("maria", "mariadb", "127.0.0.1", 3306)
+            .unwrap();
+        let (db, user) = convention_names("foo-bar", "web", "prod").unwrap();
+        store
+            .record_grant(&server.id, "foo-bar", Some("web"), "prod", &db, &user, "%")
+            .unwrap();
+
+        let (db2, user2) = convention_names("foo", "bar-web", "prod").unwrap();
+        assert_eq!(db, db2);
+        let err = store
+            .ensure_db_names_free("maria", "foo", Some("bar-web"), &db2, &user2)
+            .unwrap_err();
+        assert!(err.to_string().contains("foo-bar/web"), "{err}");
+
+        // El dueño puede volver a provisionar (otro env reusa el usuario de la app).
+        store
+            .ensure_db_names_free("maria", "foo-bar", Some("web"), &db, &user)
+            .unwrap();
+        store
+            .ensure_db_names_free(
+                "maria",
+                "foo-bar",
+                Some("web"),
+                "foo_bar_web_staging",
+                &user,
+            )
+            .unwrap();
+        // En otro server los nombres están libres.
+        store
+            .ensure_db_names_free("otro", "foo", Some("bar-web"), &db2, &user2)
+            .unwrap();
     }
 
     #[test]

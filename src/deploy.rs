@@ -121,7 +121,10 @@ pub fn run(
             Ok(())
         }
         Err(err) => {
-            store.finish_deploy(&record.id, "failed", Some(&format!("{err:#}")))?;
+            // Con el tráfico ya cambiado la web sirve la imagen nueva: `partial` la
+            // cuenta como la actual, para que redeploy y rollback no vuelvan a la anterior.
+            let status = if switched { "partial" } else { "failed" };
+            store.finish_deploy(&record.id, status, Some(&format!("{err:#}")))?;
             if switched {
                 Err(err.wrap_err(format!(
                     "deploy incompleto: la web ya sirve {image_ref} desde {}, pero falló un worker",
@@ -144,15 +147,19 @@ pub fn rollback(cfg: &Config, store: &Store, app_id: &str, opts: &Options) -> Re
     run(cfg, store, app_id, &previous, opts)
 }
 
-/// Imagen del último deploy exitoso: la que sirve la app hoy.
+/// Estados de un deploy cuya imagen quedó sirviendo la web. `partial`: la web
+/// cambió pero falló un worker.
+fn serves_web(status: &str) -> bool {
+    matches!(status, "succeeded" | "partial")
+}
+
+/// Imagen del último deploy que dejó la web sirviendo: la que sirve la app hoy.
 pub fn current_image(store: &Store, app_id: &str) -> Result<String> {
     let target = load_target(store, app_id)?;
     store
         .list_deploys(app_id, 100)?
         .into_iter()
-        .find(|d| {
-            d.status == "succeeded" && validate_image_ref(&target.image, &d.image_ref).is_ok()
-        })
+        .find(|d| serves_web(&d.status) && validate_image_ref(&target.image, &d.image_ref).is_ok())
         .map(|d| d.image_ref)
         .ok_or_else(|| eyre!("la app no tiene un deploy exitoso que repetir"))
 }
@@ -166,14 +173,15 @@ pub fn redeploy(cfg: &Config, store: &Store, app_id: &str, opts: &Options) -> Re
 }
 
 /// Solo cuenta deploys de la imagen configurada hoy: si el repositorio cambió,
-/// los anteriores ya no son un rollback válido.
+/// los anteriores ya no son un rollback válido. La actual puede ser un deploy
+/// `partial`; el destino, solo uno que terminó completo.
 fn rollback_candidate(history: &[crate::store::Deploy], image: &str) -> Option<String> {
-    let mut succeeded = history
+    let mut serving = history
         .iter()
-        .filter(|d| d.status == "succeeded" && validate_image_ref(image, &d.image_ref).is_ok());
-    let current = succeeded.next()?;
-    succeeded
-        .find(|d| d.image_ref != current.image_ref)
+        .filter(|d| serves_web(&d.status) && validate_image_ref(image, &d.image_ref).is_ok());
+    let current = serving.next()?;
+    serving
+        .find(|d| d.status == "succeeded" && d.image_ref != current.image_ref)
         .map(|d| d.image_ref.clone())
 }
 
@@ -1048,7 +1056,7 @@ fn image_id(reference: &str) -> Option<String> {
 fn refs_to_keep(history: &[crate::store::Deploy], image: &str, keep: usize) -> Vec<String> {
     let mut refs: Vec<String> = Vec::new();
     for deploy in history {
-        if deploy.status == "succeeded"
+        if serves_web(&deploy.status)
             && validate_image_ref(image, &deploy.image_ref).is_ok()
             && !refs.contains(&deploy.image_ref)
         {
@@ -1861,6 +1869,48 @@ mod tests {
         assert_eq!(rollback_candidate(&history[..2], "ghcr.io/o/web"), None);
         // Con el repositorio cambiado no se vuelve a imágenes del anterior.
         assert_eq!(rollback_candidate(&history, "ghcr.io/o/new"), None);
+    }
+
+    #[test]
+    fn a_partial_deploy_is_the_current_image_and_is_kept() {
+        let deploy = |image: &str, status: &str| crate::store::Deploy {
+            id: image.into(),
+            app_id: "app-1".into(),
+            image_ref: image.into(),
+            container: "c".into(),
+            status: status.into(),
+            actor: "me".into(),
+            message: None,
+            started_at: Utc::now(),
+            finished_at: None,
+        };
+        // La web pasó a :3 aunque falló un worker; :2 fue el último completo.
+        let history = vec![
+            deploy("ghcr.io/o/web:4", "failed"),
+            deploy("ghcr.io/o/web:3", "partial"),
+            deploy("ghcr.io/o/web:2", "succeeded"),
+            deploy("ghcr.io/o/web:1", "partial"),
+            deploy("ghcr.io/o/web:0", "succeeded"),
+        ];
+        assert_eq!(
+            rollback_candidate(&history, "ghcr.io/o/web").as_deref(),
+            Some("ghcr.io/o/web:2")
+        );
+        // Si lo último completo es la misma imagen, se salta el partial :1.
+        let history2 = vec![
+            deploy("ghcr.io/o/web:2", "succeeded"),
+            deploy("ghcr.io/o/web:1", "partial"),
+            deploy("ghcr.io/o/web:0", "succeeded"),
+        ];
+        assert_eq!(
+            rollback_candidate(&history2, "ghcr.io/o/web").as_deref(),
+            Some("ghcr.io/o/web:0")
+        );
+        // La limpieza de imágenes nunca borra la que está sirviendo.
+        assert_eq!(
+            refs_to_keep(&history, "ghcr.io/o/web", 1),
+            vec!["ghcr.io/o/web:3"]
+        );
     }
 
     #[test]
