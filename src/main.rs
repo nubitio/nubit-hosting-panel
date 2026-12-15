@@ -1848,17 +1848,18 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                             eprintln!("[skip] {} — {}", grant.server_name, e);
                             errs += 1;
                         }
-                        Ok(server) => match backup::backup(cfg, &server, &grant.db_name, &out_dir)
-                        {
-                            Ok(path) => {
-                                println!("✓ {} — {}", grant.db_name, path.display());
-                                ok += 1;
+                        Ok(server) => {
+                            match backup::backup(cfg, &server, &grant.db_name, &out_dir) {
+                                Ok(path) => {
+                                    println!("✓ {} — {}", grant.db_name, path.display());
+                                    ok += 1;
+                                }
+                                Err(e) => {
+                                    eprintln!("✗ {} — {}", grant.db_name, e);
+                                    errs += 1;
+                                }
                             }
-                            Err(e) => {
-                                eprintln!("✗ {} — {}", grant.db_name, e);
-                                errs += 1;
-                            }
-                        },
+                        }
                     }
                 }
                 if retention.is_some() || keep.is_some() {
