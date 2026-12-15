@@ -52,6 +52,13 @@ hostingctl app health porteroseguro web
 
 `doctor` valida Docker, contenedores, Caddyfile/import, credenciales DB y conexión MariaDB.
 
+También revisa cada dominio de las apps y sus alias (`--no-sites` lo salta, p. ej. sin red):
+
+- **DNS**: que resuelva y solo a IPs de este servidor (`hostname -I`). Un registro que apunta a otro lado (DNS viejo, un AAAA olvidado o un proxy/CDN delante) sale como falla.
+- **TLS**: pide el certificado a Caddy en `127.0.0.1:443` con el dominio como SNI (`openssl s_client`), así que prueba lo que sirve este servidor aunque el DNS esté mal. Falla si la cadena no es válida para el dominio o si vence en menos de 14 días (Caddy renueva a los 30: con menos, la renovación lleva semanas fallando). Los comodines (`*.efact.app`) se prueban con `hostingctl-check.efact.app`.
+
+Termina con código 1 si algo falla, así sirve en un timer o en CI. La TUI no hace estas comprobaciones de red al abrir.
+
 ## Caddy
 
 Por defecto:

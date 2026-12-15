@@ -1,6 +1,14 @@
-use std::{path::Path, process::Command};
+use std::{
+    collections::BTreeSet,
+    io::{Read, Write},
+    net::{IpAddr, ToSocketAddrs},
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
-use color_eyre::eyre::Result;
+use chrono::{NaiveDateTime, Utc};
+use color_eyre::eyre::{Result, eyre};
 
 use crate::{config::Config, db, store::Store};
 
@@ -96,6 +104,245 @@ pub fn run(cfg: &Config, store: &Store) -> Result<Vec<Check>> {
     }
 
     Ok(checks)
+}
+
+// ── Sitios: DNS y certificados ─────────────────────────────────────────────
+
+/// Días de validez por debajo de los cuales un certificado cuenta como falla.
+/// Caddy renueva a los 30 días del vencimiento: con menos de 14 la renovación
+/// lleva semanas fallando.
+const CERT_MIN_DAYS: i64 = 14;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Etiqueta con la que se prueba un dominio comodín (`*.efact.app`).
+const WILDCARD_PROBE_LABEL: &str = "hostingctl-check";
+
+/// Comprueba cada dominio de las apps y sus alias: que su DNS apunte a este
+/// servidor y que el certificado que sirve Caddy aquí (127.0.0.1:443, con el
+/// dominio como SNI) sea válido y no esté por vencer. Usa la red y `openssl`,
+/// por eso la TUI no lo corre al abrir.
+pub fn sites(store: &Store) -> Result<Vec<Check>> {
+    let mut addresses: Vec<String> = store.list_apps()?.into_iter().map(|a| a.domain).collect();
+    addresses.extend(store.list_domain_aliases()?.into_iter().map(|a| a.domain));
+    let sites: BTreeSet<Site> = addresses.iter().filter_map(|a| Site::parse(a)).collect();
+    let local = local_ips();
+    let mut checks = Vec::new();
+    for site in &sites {
+        checks.push(dns_check(site, local.as_ref()));
+        if site.tls {
+            checks.push(cert_check(site));
+        }
+    }
+    Ok(checks)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Site {
+    /// Lo que se muestra: el host tal como está en la app (`*.efact.app`).
+    label: String,
+    /// Nombre que se resuelve y se manda como SNI.
+    probe: String,
+    port: u16,
+    tls: bool,
+}
+
+impl Site {
+    /// `[http(s)://]host[:puerto][/ruta]` → host y puerto. `http://` no lleva TLS.
+    fn parse(address: &str) -> Option<Self> {
+        let address = address.trim();
+        let (tls, rest) = if let Some(rest) = address.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            (true, address.strip_prefix("https://").unwrap_or(address))
+        };
+        let authority = rest.split('/').next()?;
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) => (h, p.parse().ok()?),
+            None => (authority, if tls { 443 } else { 80 }),
+        };
+        if host.is_empty() {
+            return None;
+        }
+        let host = host.to_ascii_lowercase();
+        let probe = match host.strip_prefix("*.") {
+            Some(base) => format!("{WILDCARD_PROBE_LABEL}.{base}"),
+            None => host.clone(),
+        };
+        Some(Self {
+            label: host,
+            probe,
+            port,
+            tls,
+        })
+    }
+}
+
+fn dns_check(site: &Site, local: Option<&BTreeSet<IpAddr>>) -> Check {
+    let name = format!("DNS {}", site.label);
+    let resolved: BTreeSet<IpAddr> = match (site.probe.as_str(), site.port).to_socket_addrs() {
+        Ok(addrs) => addrs.map(|a| a.ip()).collect(),
+        Err(err) => return Check::fail(name, format!("no resuelve: {err}")),
+    };
+    let list = |ips: &BTreeSet<IpAddr>| {
+        ips.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match local {
+        Some(local) => {
+            let foreign: BTreeSet<IpAddr> = resolved.difference(local).copied().collect();
+            if foreign.is_empty() {
+                Check::ok(name, list(&resolved))
+            } else {
+                Check::fail(
+                    name,
+                    format!(
+                        "apunta a {} que no es de este servidor (¿DNS viejo o un proxy/CDN delante?)",
+                        list(&foreign)
+                    ),
+                )
+            }
+        }
+        None => Check::ok(
+            name,
+            format!("{} (sin IPs locales para comparar)", list(&resolved)),
+        ),
+    }
+}
+
+/// IPs de este servidor (`hostname -I`, Linux). `None` si no se pueden saber.
+fn local_ips() -> Option<BTreeSet<IpAddr>> {
+    let output = Command::new("hostname").arg("-I").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let ips: BTreeSet<IpAddr> = String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .filter_map(|ip| ip.parse().ok())
+        .collect();
+    (!ips.is_empty()).then_some(ips)
+}
+
+fn cert_check(site: &Site) -> Check {
+    let name = format!("TLS {}", site.label);
+    match probe_cert(site) {
+        Ok(cert) => cert_verdict(name, &cert, Utc::now().naive_utc()),
+        Err(err) => Check::fail(name, format!("{err:#}")),
+    }
+}
+
+struct CertInfo {
+    not_after: NaiveDateTime,
+    /// `Verify return code` de openssl: 0 es una cadena válida para el host.
+    verify_code: i64,
+    verify_message: String,
+}
+
+fn cert_verdict(name: String, cert: &CertInfo, now: NaiveDateTime) -> Check {
+    let days = (cert.not_after - now).num_days();
+    let expiry = format!("vence {} ({days} días)", cert.not_after.format("%Y-%m-%d"));
+    if cert.verify_code != 0 {
+        Check::fail(
+            name,
+            format!("certificado inválido: {}; {expiry}", cert.verify_message),
+        )
+    } else if days < CERT_MIN_DAYS {
+        Check::fail(
+            name,
+            format!("{expiry}; Caddy no lo está renovando, revisa sus logs"),
+        )
+    } else {
+        Check::ok(name, expiry)
+    }
+}
+
+fn probe_cert(site: &Site) -> Result<CertInfo> {
+    let connect = format!("127.0.0.1:{}", site.port);
+    let handshake = run_with_timeout(
+        Command::new("openssl").args([
+            "s_client",
+            "-connect",
+            &connect,
+            "-servername",
+            &site.probe,
+            "-verify_hostname",
+            &site.probe,
+        ]),
+        b"",
+    )?;
+    let (verify_code, verify_message) = parse_verify(&handshake)
+        .ok_or_else(|| eyre!("sin respuesta TLS en {connect} para {}", site.probe))?;
+    let pem_start = handshake
+        .find("-----BEGIN CERTIFICATE-----")
+        .ok_or_else(|| eyre!("{connect} no devolvió certificado para {}", site.probe))?;
+    let dates = run_with_timeout(
+        Command::new("openssl").args(["x509", "-noout", "-enddate"]),
+        &handshake.as_bytes()[pem_start..],
+    )?;
+    let not_after = parse_not_after(&dates)
+        .ok_or_else(|| eyre!("fecha de vencimiento ilegible: {}", dates.trim()))?;
+    Ok(CertInfo {
+        not_after,
+        verify_code,
+        verify_message,
+    })
+}
+
+/// `Verify return code: 10 (certificate has expired)` → (10, "certificate has expired").
+fn parse_verify(output: &str) -> Option<(i64, String)> {
+    let line = output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Verify return code:"))?;
+    let (code, message) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+    let message = message.trim().trim_start_matches('(').trim_end_matches(')');
+    Some((code.parse().ok()?, message.to_string()))
+}
+
+/// `notAfter=Mar  5 03:38:12 2027 GMT`
+fn parse_not_after(output: &str) -> Option<NaiveDateTime> {
+    let raw = output
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("notAfter="))?;
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    NaiveDateTime::parse_from_str(&compact, "%b %d %H:%M:%S %Y GMT").ok()
+}
+
+/// stdout de un comando, con `input` por stdin y un tope de tiempo (un
+/// `s_client` contra un puerto que no contesta se quedaría colgado).
+fn run_with_timeout(cmd: &mut Command, input: &[u8]) -> Result<String> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| eyre!("no se pudo ejecutar openssl: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let reader = std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = stdout.read_to_string(&mut buf);
+        buf
+    });
+    let started = Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        if started.elapsed() > PROBE_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(eyre!(
+                "openssl no respondió en {}s",
+                PROBE_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    reader
+        .join()
+        .map_err(|_| eyre!("no se pudo leer la salida de openssl"))
 }
 
 pub fn print(checks: &[Check]) {
@@ -205,5 +452,70 @@ fn caddy_import_check(cfg: &Config) -> Check {
         }
         Ok(_) => Check::fail("Caddy import", format!("falta `{import_line}`")),
         Err(err) => Check::fail("Caddy import", err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sites_come_from_app_addresses() {
+        let site = Site::parse("nubit.io/vinka").unwrap();
+        assert_eq!(
+            (site.probe.as_str(), site.port, site.tls),
+            ("nubit.io", 443, true)
+        );
+        let site = Site::parse("*.efact.app/").unwrap();
+        assert_eq!(site.label, "*.efact.app");
+        assert_eq!(site.probe, "hostingctl-check.efact.app");
+        let site = Site::parse("http://intra.example.com:8080/x").unwrap();
+        assert_eq!(
+            (site.probe.as_str(), site.port, site.tls),
+            ("intra.example.com", 8080, false)
+        );
+        let site = Site::parse("https://Api.Example.com").unwrap();
+        assert_eq!(site.probe, "api.example.com");
+        assert!(Site::parse("").is_none());
+    }
+
+    #[test]
+    fn openssl_output_is_parsed() {
+        assert_eq!(
+            parse_not_after("notAfter=Mar  5 03:38:12 2027 GMT\n"),
+            NaiveDateTime::parse_from_str("2027-03-05 03:38:12", "%Y-%m-%d %H:%M:%S").ok()
+        );
+        assert_eq!(
+            parse_not_after("notAfter=Dec 14 23:00:00 2026 GMT"),
+            NaiveDateTime::parse_from_str("2026-12-14 23:00:00", "%Y-%m-%d %H:%M:%S").ok()
+        );
+        let out = "CONNECTED\n---\nVerify return code: 10 (certificate has expired)\n";
+        assert_eq!(
+            parse_verify(out),
+            Some((10, "certificate has expired".into()))
+        );
+        assert_eq!(
+            parse_verify("    Verify return code: 0 (ok)"),
+            Some((0, "ok".into()))
+        );
+        assert_eq!(parse_verify("no tls"), None);
+    }
+
+    #[test]
+    fn certificates_close_to_expiry_or_invalid_fail() {
+        let now =
+            NaiveDateTime::parse_from_str("2026-12-14 00:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        let cert = |days: i64, code: i64| CertInfo {
+            not_after: now + chrono::Duration::days(days),
+            verify_code: code,
+            verify_message: "hostname mismatch".into(),
+        };
+        assert!(cert_verdict("x".into(), &cert(60, 0), now).ok);
+        let soon = cert_verdict("x".into(), &cert(5, 0), now);
+        assert!(!soon.ok);
+        assert!(soon.detail.contains("5 días"));
+        let bad = cert_verdict("x".into(), &cert(60, 62), now);
+        assert!(!bad.ok);
+        assert!(bad.detail.contains("hostname mismatch"));
     }
 }
