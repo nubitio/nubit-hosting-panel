@@ -47,8 +47,12 @@ enum Command {
     Tui,
     /// Muestra resumen de estado local
     Status,
-    /// Diagnostica dependencias, Caddy, Docker y DBs
-    Doctor,
+    /// Diagnostica dependencias, Caddy, Docker y DBs; también el DNS y el certificado de cada dominio
+    Doctor {
+        /// No comprobar DNS ni certificados de los dominios (sin red)
+        #[arg(long)]
+        no_sites: bool,
+    },
     /// Gestionar clientes
     Client(ClientCommand),
     /// Gestionar sitios/apps
@@ -997,8 +1001,11 @@ fn main() -> Result<()> {
         }
         Command::Tui => tui::run(&store, &cfg)?,
         Command::Status => print_status(&cfg, &store)?,
-        Command::Doctor => {
-            let checks = doctor::run(&cfg, &store)?;
+        Command::Doctor { no_sites } => {
+            let mut checks = doctor::run(&cfg, &store)?;
+            if !no_sites {
+                checks.extend(doctor::sites(&store)?);
+            }
             let failed = checks.iter().any(|check| !check.ok);
             doctor::print(&checks);
             if failed {
