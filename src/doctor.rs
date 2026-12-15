@@ -345,6 +345,36 @@ fn run_with_timeout(cmd: &mut Command, input: &[u8]) -> Result<String> {
         .map_err(|_| eyre!("no se pudo leer la salida de openssl"))
 }
 
+/// Resumen del doctor para SigNoz. Con fallas es un error y nombra cada una,
+/// para que la alerta diga qué revisar sin entrar al servidor.
+pub fn report_event(checks: &[Check]) -> crate::events::Event {
+    use crate::events::{Event, Priority, short};
+    let failed: Vec<&Check> = checks.iter().filter(|c| !c.ok).collect();
+    let (priority, message) = if failed.is_empty() {
+        (
+            Priority::Info,
+            format!("hostingctl doctor ok: {} checks", checks.len()),
+        )
+    } else {
+        let list = failed
+            .iter()
+            .map(|c| format!("{} ({})", c.name, short(&c.detail)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        (
+            Priority::Error,
+            format!(
+                "hostingctl doctor FAILED {} of {}: {list}",
+                failed.len(),
+                checks.len()
+            ),
+        )
+    };
+    Event::new("doctor", priority, message)
+        .field("CHECKS", checks.len().to_string())
+        .field("FAILED", failed.len().to_string())
+}
+
 pub fn print(checks: &[Check]) {
     for check in checks {
         let marker = if check.ok { "✓" } else { "✗" };
@@ -458,6 +488,25 @@ fn caddy_import_check(cfg: &Config) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_names_every_failed_check() {
+        let checks = vec![
+            Check::ok("docker", "disponible"),
+            Check::fail("TLS a.com", "vence 2027-01-01 (5 días)\nmás"),
+            Check::fail("DNS b.com", "no resuelve"),
+        ];
+        let event = report_event(&checks);
+        assert_eq!(event.priority, crate::events::Priority::Error);
+        assert_eq!(
+            event.message,
+            "hostingctl doctor FAILED 2 of 3: TLS a.com (vence 2027-01-01 (5 días)); DNS b.com (no resuelve)"
+        );
+        assert!(event.journal_entry().contains("HOSTINGCTL_FAILED=2\n"));
+        let ok = report_event(&checks[..1]);
+        assert_eq!(ok.priority, crate::events::Priority::Info);
+        assert_eq!(ok.message, "hostingctl doctor ok: 1 checks");
+    }
 
     #[test]
     fn sites_come_from_app_addresses() {

@@ -22,6 +22,12 @@ pub const UPDATE: Job = Job {
     randomized_delay_secs: 1800,
 };
 
+pub const DOCTOR: Job = Job {
+    name: "hostingctl-doctor",
+    description: "Daily doctor",
+    randomized_delay_secs: 300,
+};
+
 pub const IMAGE_PRUNE: Job = Job {
     name: "hostingctl-image-prune",
     description: "Unused Docker image cleanup",

@@ -59,6 +59,29 @@ También revisa cada dominio de las apps y sus alias (`--no-sites` lo salta, p. 
 
 Termina con código 1 si algo falla, así sirve en un timer o en CI. La TUI no hace estas comprobaciones de red al abrir.
 
+Doctor diario con aviso en SigNoz:
+
+```sh
+hostingctl doctor auto enable    # timer hostingctl-doctor, 06:00 todos los días
+hostingctl doctor auto status
+hostingctl doctor --report       # lo que corre el timer: publica el resultado en el journal
+```
+
+## Eventos en SigNoz
+
+hostingctl escribe en el journal de systemd (`journalctl -t hostingctl`) un evento por deploy, rollback y redeploy, y uno por cada `doctor --report`. El colector OpenTelemetry de cada servidor ya manda el journal a SigNoz, así que no hacen falta credenciales ni red. Los campos van con prefijo `HOSTINGCTL_`:
+
+| Campo | Valores |
+|---|---|
+| `HOSTINGCTL_EVENT` | `deploy`, `doctor` |
+| `HOSTINGCTL_KIND` | `deploy`, `rollback`, `redeploy` |
+| `HOSTINGCTL_APP` | `<cliente>/<app>` |
+| `HOSTINGCTL_STATUS` | `succeeded`, `failed` (la versión anterior sigue sirviendo), `partial` (la web ya sirve la nueva pero falló un worker) |
+| `HOSTINGCTL_IMAGE`, `HOSTINGCTL_ACTOR`, `HOSTINGCTL_DURATION_S`, `HOSTINGCTL_ERROR` | detalle del deploy |
+| `HOSTINGCTL_CHECKS`, `HOSTINGCTL_FAILED` | resumen del doctor |
+
+`PRIORITY` es 6 en un deploy exitoso o un doctor sin fallas, 4 en un deploy `failed` y 3 en uno `partial` o un doctor con fallas. En SigNoz el cuerpo del log es el JSON del journal: se filtra con `body CONTAINS '"HOSTINGCTL_STATUS":"partial"'`.
+
 ## Caddy
 
 Por defecto:

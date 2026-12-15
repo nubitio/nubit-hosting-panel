@@ -66,6 +66,19 @@ pub fn run(
     image_ref: &str,
     opts: &Options,
 ) -> Result<()> {
+    run_as(cfg, store, app_id, image_ref, opts, "deploy")
+}
+
+/// `kind`: deploy, rollback o redeploy; solo cambia el evento que se publica.
+fn run_as(
+    cfg: &Config,
+    store: &Store,
+    app_id: &str,
+    image_ref: &str,
+    opts: &Options,
+    kind: &str,
+) -> Result<()> {
+    let started = std::time::Instant::now();
     let target = load_target(store, app_id)?;
     validate_image_ref(&target.image, image_ref)?;
 
@@ -87,6 +100,17 @@ pub fn run(
 
     let roles = store.list_deploy_roles(&app.id)?;
     let mut switched = false;
+    let publish = |status: &str, error: Option<&str>| {
+        crate::events::emit(&deploy_event(
+            &app,
+            kind,
+            status,
+            image_ref,
+            &actor,
+            started.elapsed().as_secs(),
+            error,
+        ))
+    };
     match execute(
         cfg,
         store,
@@ -100,6 +124,7 @@ pub fn run(
     ) {
         Ok(()) => {
             store.finish_deploy(&record.id, "succeeded", None)?;
+            publish("succeeded", None);
             println!("✓ deploy listo: {} sirve {}", plan.next, image_ref);
             let suffixes: Vec<String> = roles
                 .iter()
@@ -125,6 +150,7 @@ pub fn run(
             // cuenta como la actual, para que redeploy y rollback no vuelvan a la anterior.
             let status = if switched { "partial" } else { "failed" };
             store.finish_deploy(&record.id, status, Some(&format!("{err:#}")))?;
+            publish(status, Some(&format!("{err:#}")));
             if switched {
                 Err(err.wrap_err(format!(
                     "deploy incompleto: la web ya sirve {image_ref} desde {}, pero falló un worker",
@@ -144,7 +170,44 @@ pub fn rollback(cfg: &Config, store: &Store, app_id: &str, opts: &Options) -> Re
     let previous = rollback_candidate(&history, &target.image)
         .ok_or_else(|| eyre!("no hay un deploy exitoso anterior al que volver"))?;
     println!("rollback a {}", previous);
-    run(cfg, store, app_id, &previous, opts)
+    run_as(cfg, store, app_id, &previous, opts, "rollback")
+}
+
+/// Evento de fin de deploy para SigNoz (vía journal). `partial` es un error: la
+/// web ya sirve la imagen nueva pero un worker no arrancó, y nada más lo avisa.
+/// `failed` es un aviso: la versión anterior sigue sirviendo y CI queda en rojo.
+fn deploy_event(
+    app: &App,
+    kind: &str,
+    status: &str,
+    image_ref: &str,
+    actor: &str,
+    duration_secs: u64,
+    error: Option<&str>,
+) -> crate::events::Event {
+    use crate::events::{Event, Priority, short};
+    let priority = match status {
+        "succeeded" => Priority::Info,
+        "partial" => Priority::Error,
+        _ => Priority::Warning,
+    };
+    let name = format!("{}/{}", app.client_slug, app.slug);
+    let mut message =
+        format!("hostingctl {kind} {name} {status}: {image_ref} ({duration_secs}s, {actor})");
+    if let Some(error) = error {
+        message.push_str(&format!(" — {}", short(error)));
+    }
+    let mut event = Event::new("deploy", priority, message)
+        .field("KIND", kind)
+        .field("APP", name)
+        .field("STATUS", status)
+        .field("IMAGE", image_ref)
+        .field("ACTOR", actor)
+        .field("DURATION_S", duration_secs.to_string());
+    if let Some(error) = error {
+        event = event.field("ERROR", short(error));
+    }
+    event
 }
 
 /// Estados de un deploy cuya imagen quedó sirviendo la web. `partial`: la web
@@ -169,7 +232,7 @@ pub fn current_image(store: &Store, app_id: &str) -> Result<String> {
 pub fn redeploy(cfg: &Config, store: &Store, app_id: &str, opts: &Options) -> Result<()> {
     let image = current_image(store, app_id)?;
     println!("redeploy de {image} para aplicar las variables");
-    run(cfg, store, app_id, &image, opts)
+    run_as(cfg, store, app_id, &image, opts, "redeploy")
 }
 
 /// Solo cuenta deploys de la imagen configurada hoy: si el repositorio cambió,
@@ -1867,6 +1930,45 @@ mod tests {
         assert_eq!(rollback_candidate(&history[..2], "ghcr.io/o/web"), None);
         // Con el repositorio cambiado no se vuelve a imágenes del anterior.
         assert_eq!(rollback_candidate(&history, "ghcr.io/o/new"), None);
+    }
+
+    #[test]
+    fn deploy_events_rank_partial_as_error_and_carry_the_app() {
+        use crate::events::Priority;
+        let web = app("x:80");
+        let ok = deploy_event(&web, "deploy", "succeeded", "img:2", "ci", 42, None);
+        assert_eq!(ok.priority, Priority::Info);
+        let entry = ok.journal_entry();
+        assert!(entry.contains("HOSTINGCTL_STATUS=succeeded\n"), "{entry}");
+        assert!(entry.contains("HOSTINGCTL_KIND=deploy\n"), "{entry}");
+        assert!(entry.contains(&format!(
+            "HOSTINGCTL_APP={}/{}\n",
+            web.client_slug, web.slug
+        )));
+
+        let partial = deploy_event(
+            &web,
+            "redeploy",
+            "partial",
+            "img:2",
+            "ci",
+            9,
+            Some("worker x\ndetalle"),
+        );
+        assert_eq!(partial.priority, Priority::Error);
+        assert!(
+            partial.message.ends_with("— worker x"),
+            "{}",
+            partial.message
+        );
+        assert!(
+            partial
+                .journal_entry()
+                .contains("HOSTINGCTL_ERROR=worker x\n")
+        );
+
+        let failed = deploy_event(&web, "rollback", "failed", "img:1", "ci", 3, Some("boom"));
+        assert_eq!(failed.priority, Priority::Warning);
     }
 
     #[test]

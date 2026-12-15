@@ -7,6 +7,7 @@ mod deploy;
 mod docker;
 mod doctor;
 mod envfile;
+mod events;
 mod export;
 mod images;
 mod mssql;
@@ -52,6 +53,11 @@ enum Command {
         /// No comprobar DNS ni certificados de los dominios (sin red)
         #[arg(long)]
         no_sites: bool,
+        /// Publicar el resultado en el journal (`journalctl -t hostingctl`), que llega a SigNoz
+        #[arg(long)]
+        report: bool,
+        #[command(subcommand)]
+        command: Option<DoctorSubcommand>,
     },
     /// Gestionar clientes
     Client(ClientCommand),
@@ -402,6 +408,29 @@ enum ImageSubcommand {
         #[command(subcommand)]
         command: AutoPruneSubcommand,
     },
+}
+
+#[derive(Subcommand)]
+enum DoctorSubcommand {
+    /// Doctor diario con un timer de systemd que publica las fallas en SigNoz
+    Auto {
+        #[command(subcommand)]
+        command: AutoDoctorSubcommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutoDoctorSubcommand {
+    /// Instalar el timer (por defecto a diario a las 06:00, con hasta 5 min de azar)
+    Enable {
+        #[arg(long, default_value = "*-*-* 06:00:00")]
+        schedule: String,
+        /// Binario a ejecutar; por defecto el actual
+        #[arg(long)]
+        binary: Option<String>,
+    },
+    Disable,
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -1001,10 +1030,59 @@ fn main() -> Result<()> {
         }
         Command::Tui => tui::run(&store, &cfg)?,
         Command::Status => print_status(&cfg, &store)?,
-        Command::Doctor { no_sites } => {
+        Command::Doctor {
+            command: Some(DoctorSubcommand::Auto { command }),
+            ..
+        } => match command {
+            AutoDoctorSubcommand::Enable { schedule, binary } => {
+                let binary = match binary {
+                    Some(binary) => binary,
+                    None => std::env::current_exe()?
+                        .canonicalize()?
+                        .display()
+                        .to_string(),
+                };
+                if binary.chars().any(char::is_whitespace) {
+                    bail!("la ruta del binario no puede tener espacios: {binary}");
+                }
+                schedule::install_job(
+                    &schedule::DOCTOR,
+                    &schedule,
+                    &format!("{binary} doctor --report"),
+                )?;
+                println!("✓ doctor diario activado: hostingctl-doctor.timer ({schedule})");
+                println!("  logs:   journalctl -u hostingctl-doctor.service");
+            }
+            AutoDoctorSubcommand::Disable => {
+                schedule::uninstall_job(&schedule::DOCTOR)?;
+                println!("✓ doctor diario desactivado");
+            }
+            AutoDoctorSubcommand::Status => {
+                let s = schedule::job_status(&schedule::DOCTOR)?;
+                println!("enabled: {}", s.enabled);
+                println!(
+                    "last:    {}{}",
+                    s.last_run.unwrap_or_else(|| "never".to_string()),
+                    s.last_result.map(|r| format!(" ({r})")).unwrap_or_default()
+                );
+                println!(
+                    "next:    {}",
+                    s.next_run.unwrap_or_else(|| "unknown".to_string())
+                );
+                println!("logs:    journalctl -u hostingctl-doctor.service");
+            }
+        },
+        Command::Doctor {
+            no_sites,
+            report,
+            command: None,
+        } => {
             let mut checks = doctor::run(&cfg, &store)?;
             if !no_sites {
                 checks.extend(doctor::sites(&store)?);
+            }
+            if report {
+                events::emit(&doctor::report_event(&checks));
             }
             let failed = checks.iter().any(|check| !check.ok);
             doctor::print(&checks);
