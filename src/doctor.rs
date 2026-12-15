@@ -512,16 +512,10 @@ mod tests {
         };
         assert!(cert_verdict("x".into(), &cert(60, 0), now).ok);
         let soon = cert_verdict("x".into(), &cert(5, 0), now);
-        assert!(
-            !soon.ok && soon.detail.contains("5 días"),
-            "{}",
-            soon.detail
-        );
+        assert!(!soon.ok);
+        assert!(soon.detail.contains("5 días"));
         let bad = cert_verdict("x".into(), &cert(60, 62), now);
-        assert!(
-            !bad.ok && bad.detail.contains("hostname mismatch"),
-            "{}",
-            bad.detail
-        );
+        assert!(!bad.ok);
+        assert!(bad.detail.contains("hostname mismatch"));
     }
 }
