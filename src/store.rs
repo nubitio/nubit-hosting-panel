@@ -115,7 +115,15 @@ pub struct DeployKey {
     pub public_key: String,
     /// Apps (`cliente/app`) que esta clave puede desplegar.
     pub apps: Vec<String>,
+    /// `deploy` (deploy/rollback/history de sus apps) u `ops` (operación de
+    /// todo el servidor sin ver secretos, para agentes).
+    #[serde(default = "default_key_scope")]
+    pub scope: String,
     pub created_at: DateTime<Utc>,
+}
+
+fn default_key_scope() -> String {
+    "deploy".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,6 +398,10 @@ const MIGRATIONS: &[&str] = &[
         env_file TEXT,
         created_at TEXT NOT NULL
     );
+    "#,
+    // v13 — claves SSH de operación (`ops`) además de las de deploy
+    r#"
+    ALTER TABLE deploy_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'deploy';
     "#,
 ];
 
@@ -1220,13 +1232,34 @@ impl Store {
 
     /// Crea o reemplaza una clave de deploy y las apps que puede desplegar.
     pub fn put_deploy_key(&self, name: &str, public_key: &str, app_ids: &[String]) -> Result<()> {
+        self.put_key(name, public_key, "deploy", app_ids)
+    }
+
+    /// Clave de operación: sin apps; lo que puede hacer lo decide `ops-ssh`.
+    pub fn put_ops_key(&self, name: &str, public_key: &str) -> Result<()> {
+        self.put_key(name, public_key, "ops", &[])
+    }
+
+    pub fn key_scope(&self, name: &str) -> Result<Option<String>> {
+        match self.conn.query_row(
+            "SELECT scope FROM deploy_keys WHERE name = ?1",
+            [name],
+            |r| r.get(0),
+        ) {
+            Ok(scope) => Ok(Some(scope)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn put_key(&self, name: &str, public_key: &str, scope: &str, app_ids: &[String]) -> Result<()> {
         validate_slug(name)?;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM deploy_keys WHERE name = ?1", [name])?;
         let id = Uuid::new_v4().to_string();
         tx.execute(
-            "INSERT INTO deploy_keys (id, name, public_key, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![id, name, public_key, Utc::now().to_rfc3339()],
+            "INSERT INTO deploy_keys (id, name, public_key, scope, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, public_key, scope, Utc::now().to_rfc3339()],
         )?;
         for app_id in app_ids {
             tx.execute(
@@ -1249,9 +1282,9 @@ impl Store {
     }
 
     pub fn list_deploy_keys(&self) -> Result<Vec<DeployKey>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name, public_key, created_at FROM deploy_keys ORDER BY name")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, public_key, scope, created_at FROM deploy_keys ORDER BY name",
+        )?;
         let keys = stmt
             .query_map([], |row| {
                 Ok(DeployKey {
@@ -1259,7 +1292,8 @@ impl Store {
                     name: row.get(1)?,
                     public_key: row.get(2)?,
                     apps: Vec::new(),
-                    created_at: parse_dt(row.get::<_, String>(3)?)?,
+                    scope: row.get(3)?,
+                    created_at: parse_dt(row.get::<_, String>(4)?)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1281,7 +1315,7 @@ impl Store {
     pub fn deploy_key_allows(&self, key_name: &str, app_id: &str) -> Result<bool> {
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM deploy_key_apps k JOIN deploy_keys d ON d.id = k.key_id
-             WHERE d.name = ?1 AND k.app_id = ?2",
+             WHERE d.name = ?1 AND k.app_id = ?2 AND d.scope = 'deploy'",
             params![key_name, app_id],
             |r| r.get(0),
         )?;
@@ -1736,6 +1770,28 @@ mod tests {
         store
             .ensure_db_names_free("otro", "foo", Some("bar-web"), &db2, &user2)
             .unwrap();
+    }
+
+    #[test]
+    fn ops_keys_cannot_deploy_and_report_their_scope() {
+        let store = Store::open(&tempfile()).unwrap();
+        store.add_client("nubit", "Nubit", None).unwrap();
+        let app = store
+            .add_app("nubit", "web", "web.example.com", "web:80")
+            .unwrap();
+        store.put_ops_key("claude", "ssh-ed25519 AAAAops").unwrap();
+        assert_eq!(store.key_scope("claude").unwrap().as_deref(), Some("ops"));
+        assert_eq!(store.key_scope("nadie").unwrap(), None);
+        assert!(!store.deploy_key_allows("claude", &app.id).unwrap());
+        store
+            .put_deploy_key("gha", "ssh-ed25519 AAAAgha", std::slice::from_ref(&app.id))
+            .unwrap();
+        assert_eq!(store.key_scope("gha").unwrap().as_deref(), Some("deploy"));
+        let keys = store.list_deploy_keys().unwrap();
+        assert_eq!(
+            keys.iter().find(|k| k.name == "claude").unwrap().scope,
+            "ops"
+        );
     }
 
     #[test]

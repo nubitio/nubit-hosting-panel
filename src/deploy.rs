@@ -1413,10 +1413,18 @@ fn render_authorized_keys(existing: &str, keys: &[DeployKey], binary: &str) -> R
         out.push_str(KEYS_BEGIN);
         out.push('\n');
         for key in keys {
+            // `restrict` quita pty, reenvíos y agent forwarding; el comando
+            // forzado ignora lo que pida el cliente salvo SSH_ORIGINAL_COMMAND.
+            let entry = if key.scope == "ops" {
+                "ops-ssh"
+            } else {
+                "deploy-ssh"
+            };
             out.push_str(&format!(
-                "restrict,command=\"{binary} deploy-ssh --key {name}\" {key} hostingctl-deploy-{name}\n",
+                "restrict,command=\"{binary} {entry} --key {name}\" {key} hostingctl-{scope}-{name}\n",
                 name = key.name,
                 key = key.public_key,
+                scope = key.scope,
             ));
         }
         out.push_str(KEYS_END);
@@ -2081,6 +2089,7 @@ mod tests {
             name: name.into(),
             public_key: public_key.into(),
             apps: vec![],
+            scope: "deploy".into(),
             created_at: Utc::now(),
         }
     }
@@ -2105,6 +2114,19 @@ mod tests {
 
         let cleared = render_authorized_keys(&out, &[], "/x").unwrap();
         assert_eq!(cleared, "ssh-ed25519 AAAAadmin admin@laptop\n");
+    }
+
+    #[test]
+    fn ops_keys_get_their_own_forced_command() {
+        let mut ops = key("claude", "ssh-ed25519 AAAAops");
+        ops.scope = "ops".into();
+        let out = render_authorized_keys("", &[ops], "/usr/local/bin/hostingctl").unwrap();
+        assert!(
+            out.contains(
+                "restrict,command=\"/usr/local/bin/hostingctl ops-ssh --key claude\" ssh-ed25519 AAAAops hostingctl-ops-claude\n"
+            ),
+            "{out}"
+        );
     }
 
     #[test]

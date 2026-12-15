@@ -83,6 +83,12 @@ enum Command {
         #[arg(long)]
         key: String,
     },
+    /// Entrada para claves de operación SSH (comando forzado en authorized_keys)
+    #[command(hide = true)]
+    OpsSsh {
+        #[arg(long)]
+        key: String,
+    },
     /// Exportar metadata del panel en JSON
     Export {
         #[arg(long, default_value = "hostingctl-export.json")]
@@ -593,15 +599,19 @@ enum DeploySubcommand {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
-    /// Autorizar una clave SSH (p. ej. de GitHub Actions) a desplegar ciertas apps
+    /// Autorizar una clave SSH (p. ej. de GitHub Actions) a desplegar ciertas apps,
+    /// o con --ops una clave de operación para agentes (ver `hostingctl ops-ssh`)
     KeyAdd {
         name: String,
         /// Línea de la clave pública o ruta a un archivo .pub
         #[arg(long)]
         public_key: String,
         /// App `cliente/app` que puede desplegar; repetible
-        #[arg(long = "app", required = true)]
+        #[arg(long = "app", required_unless_present = "ops", conflicts_with = "ops")]
         apps: Vec<String>,
+        /// Clave de operación: estado, doctor, variables y stacks sin ver secretos, rollback
+        #[arg(long)]
+        ops: bool,
     },
     KeyList,
     KeyDelete {
@@ -1019,8 +1029,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = Config::load_or_create()?;
     let store = Store::open(&cfg.db_path())?;
+    run_command(&cfg, &store, cli.command)
+}
 
-    match cli.command {
+fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
+    match command {
         Command::Init => {
             println!("config: {}", Config::default_path()?.display());
             println!("data:   {}", cfg.data_dir.display());
@@ -1028,8 +1041,8 @@ fn main() -> Result<()> {
             println!("caddy:  {}", cfg.caddyfile_path.display());
             println!("managed:{}", cfg.caddy_managed_path.display());
         }
-        Command::Tui => tui::run(&store, &cfg)?,
-        Command::Status => print_status(&cfg, &store)?,
+        Command::Tui => tui::run(store, cfg)?,
+        Command::Status => print_status(cfg, store)?,
         Command::Doctor {
             command: Some(DoctorSubcommand::Auto { command }),
             ..
@@ -1077,9 +1090,9 @@ fn main() -> Result<()> {
             report,
             command: None,
         } => {
-            let mut checks = doctor::run(&cfg, &store)?;
+            let mut checks = doctor::run(cfg, store)?;
             if !no_sites {
-                checks.extend(doctor::sites(&store)?);
+                checks.extend(doctor::sites(store)?);
             }
             if report {
                 events::emit(&doctor::report_event(&checks));
@@ -1102,7 +1115,7 @@ fn main() -> Result<()> {
                 email,
                 notes,
             } => {
-                let client = find_client(&store, &slug)?;
+                let client = find_client(store, &slug)?;
                 let next_slug = new_slug.as_deref().unwrap_or(&slug);
                 store.update_client(
                     &client.id,
@@ -1115,7 +1128,7 @@ fn main() -> Result<()> {
             }
             ClientSubcommand::Delete { slug, yes } => {
                 require_yes(yes, "delete client")?;
-                let client = find_client(&store, &slug)?;
+                let client = find_client(store, &slug)?;
                 store.delete_client(&client.id)?;
                 println!("cliente eliminado: {}", slug);
             }
@@ -1152,7 +1165,7 @@ fn main() -> Result<()> {
                 upstream,
                 notes,
             } => {
-                let app = find_app(&store, &client, &slug)?;
+                let app = find_app(store, &client, &slug)?;
                 let next_client = new_client.as_deref().unwrap_or(&client);
                 let next_slug = new_slug.as_deref().unwrap_or(&slug);
                 store.update_app(
@@ -1167,7 +1180,7 @@ fn main() -> Result<()> {
             }
             AppSubcommand::Delete { client, slug, yes } => {
                 require_yes(yes, "delete app")?;
-                let app = find_app(&store, &client, &slug)?;
+                let app = find_app(store, &client, &slug)?;
                 store.delete_app(&app.id)?;
                 println!("app eliminada: {}/{}", client, slug);
             }
@@ -1176,7 +1189,7 @@ fn main() -> Result<()> {
                 app,
                 domain,
             } => {
-                let app = find_app(&store, &client, &app)?;
+                let app = find_app(store, &client, &app)?;
                 let alias = store.add_domain_alias(&app.id, &domain)?;
                 println!(
                     "alias creado: {} -> {}/{}",
@@ -1204,7 +1217,7 @@ fn main() -> Result<()> {
             }
             AppSubcommand::AliasDelete { domain, yes } => {
                 require_yes(yes, "delete alias")?;
-                let alias = find_alias_by_domain(&store, &domain)?;
+                let alias = find_alias_by_domain(store, &domain)?;
                 store.delete_domain_alias(&alias.id)?;
                 println!("alias eliminado: {}", domain);
             }
@@ -1215,7 +1228,7 @@ fn main() -> Result<()> {
                 follow,
                 since,
             } => {
-                let app = find_app(&store, &client, &slug)?;
+                let app = find_app(store, &client, &slug)?;
                 let container = container_for_app(&app)?;
                 docker::logs(&container, tail, follow, since.as_deref())?;
             }
@@ -1224,7 +1237,7 @@ fn main() -> Result<()> {
                 slug,
                 command,
             } => {
-                let app = find_app(&store, &client, &slug)?;
+                let app = find_app(store, &client, &slug)?;
                 let container = container_for_app(&app)?;
                 docker::exec(&container, &command)?;
             }
@@ -1233,13 +1246,13 @@ fn main() -> Result<()> {
                 slug,
                 shell,
             } => {
-                let app = find_app(&store, &client, &slug)?;
+                let app = find_app(store, &client, &slug)?;
                 let container = container_for_app(&app)?;
                 docker::shell(&container, &shell)?;
             }
             AppSubcommand::Health { client, slug } => {
-                let app = find_app(&store, &client, &slug)?;
-                let checks = app_health(&cfg, &store, &app)?;
+                let app = find_app(store, &client, &slug)?;
+                let checks = app_health(cfg, store, &app)?;
                 print_health_checks(&checks);
                 if checks.iter().any(|check| !check.ok) {
                     std::process::exit(1);
@@ -1285,7 +1298,7 @@ fn main() -> Result<()> {
                 shell,
                 app,
             } => {
-                let user = find_ssh_user(&store, &username)?;
+                let user = find_ssh_user(store, &username)?;
                 if user.shell != shell {
                     ssh::set_shell(&username, &shell)?;
                 }
@@ -1294,7 +1307,7 @@ fn main() -> Result<()> {
             }
             SshSubcommand::UserDelete { username, yes } => {
                 require_yes(yes, "delete ssh user")?;
-                let user = find_ssh_user(&store, &username)?;
+                let user = find_ssh_user(store, &username)?;
                 store.delete_ssh_user(&user.id)?;
                 ssh::delete_user(&username)?;
                 println!("usuario SSH eliminado: {}", username);
@@ -1304,7 +1317,7 @@ fn main() -> Result<()> {
                 label,
                 public_key,
             } => {
-                let user = find_ssh_user(&store, &username)?;
+                let user = find_ssh_user(store, &username)?;
                 let key = store.add_ssh_key(&user.id, &label, &public_key)?;
                 let keys = store.keys_for_user(&user.id)?;
                 ssh::sync_authorized_keys(&username, &user.home_dir, &keys)?;
@@ -1332,7 +1345,7 @@ fn main() -> Result<()> {
                 yes,
             } => {
                 require_yes(yes, "delete ssh key")?;
-                let user = find_ssh_user(&store, &username)?;
+                let user = find_ssh_user(store, &username)?;
                 let key = store
                     .keys_for_user(&user.id)?
                     .into_iter()
@@ -1346,7 +1359,7 @@ fn main() -> Result<()> {
         },
         Command::Caddy(cmd) => match cmd.command {
             CaddySubcommand::Bootstrap => {
-                let changed = caddy::bootstrap(&cfg)?;
+                let changed = caddy::bootstrap(cfg)?;
                 if changed {
                     println!("import agregado a {}", cfg.caddyfile_path.display());
                 } else {
@@ -1359,7 +1372,7 @@ fn main() -> Result<()> {
             ),
             CaddySubcommand::Apply { reload } => {
                 caddy::apply(
-                    &cfg,
+                    cfg,
                     &store.list_apps()?,
                     &store.list_domain_aliases()?,
                     reload,
@@ -1371,7 +1384,7 @@ fn main() -> Result<()> {
             }
         },
         Command::Export { out } => {
-            let exported = export::write(&store, &out)?;
+            let exported = export::write(store, &out)?;
             println!(
                 "export creado: {} (clients={}, apps={}, db_servers={}, grants={}, ssh_users={}, ssh_keys={}, aliases={})",
                 out.display(),
@@ -1396,7 +1409,7 @@ fn main() -> Result<()> {
             }
         }
         Command::Agent(cmd) => match cmd.command {
-            AgentSubcommand::Run => agent::run(&cfg, &store)?,
+            AgentSubcommand::Run => agent::run(cfg, store)?,
             AgentSubcommand::Install {
                 control_url,
                 binary,
@@ -1444,8 +1457,8 @@ fn main() -> Result<()> {
                 )?;
                 println!("perfil:      {}", profile.as_str());
                 println!("capacidades: {}", profile.capabilities().join(", "));
-                println!("pendientes:  {}", agent::journal::pending_count(&store)?);
-                let recent = agent::journal::recent(&store, limit)?;
+                println!("pendientes:  {}", agent::journal::pending_count(store)?);
+                let recent = agent::journal::recent(store, limit)?;
                 if !recent.is_empty() {
                     println!();
                 }
@@ -1473,7 +1486,7 @@ fn main() -> Result<()> {
                     bail!("--days debe ser al menos 1");
                 }
                 let report = images::prune(
-                    &store,
+                    store,
                     cfg.deploy_keep_images,
                     chrono::Duration::days(days),
                     apply,
@@ -1592,7 +1605,7 @@ fn main() -> Result<()> {
                 if !yes {
                     bail!("import requiere --yes; usa --dry-run para validar sin aplicar");
                 }
-                let summary = export::import(&store, &imported)?;
+                let summary = export::import(store, &imported)?;
                 println!(
                     "import aplicado: clients={}, apps={}, db_servers={}, grants={}, ssh_users={}, ssh_keys={}, aliases={}",
                     summary.clients,
@@ -1637,7 +1650,7 @@ fn main() -> Result<()> {
                 name,
             } => {
                 let server = store.db_server(&server)?;
-                db::create_database(&cfg, &server, &name)?;
+                db::create_database(cfg, &server, &name)?;
                 println!("database lista: {}", name);
             }
             DbSubcommand::CreateUser {
@@ -1649,7 +1662,7 @@ fn main() -> Result<()> {
             } => {
                 let password = resolve_password(password, generate)?;
                 let server = store.db_server(&server)?;
-                db::create_user(&cfg, &server, &username, &host, &password)?;
+                db::create_user(cfg, &server, &username, &host, &password)?;
                 println!("usuario listo: '{}'@'{}'", username, host);
                 print_secret(&password);
             }
@@ -1662,7 +1675,7 @@ fn main() -> Result<()> {
             } => {
                 let server = store.db_server(&server)?;
                 db::grant_all(
-                    &cfg, &store, &server, &client, None, "prod", &database, &username, &host,
+                    cfg, store, &server, &client, None, "prod", &database, &username, &host,
                 )?;
                 println!(
                     "grant aplicado: {}.* -> '{}'@'{}'",
@@ -1678,7 +1691,7 @@ fn main() -> Result<()> {
                 app,
                 env,
             } => {
-                let grant = find_database_grant(&store, &server, &database, &username, &host)?;
+                let grant = find_database_grant(store, &server, &database, &username, &host)?;
                 store.reassign_database_grant(
                     &grant.id,
                     &client,
@@ -1709,8 +1722,8 @@ fn main() -> Result<()> {
                 let password = resolve_password(password, generate)?;
                 let server = store.db_server(&server)?;
                 let provisioned = db::provision(
-                    &cfg,
-                    &store,
+                    cfg,
+                    store,
                     &server,
                     &client,
                     &app,
@@ -1736,7 +1749,7 @@ fn main() -> Result<()> {
             } => {
                 let password = resolve_password(password, generate)?;
                 let server = store.db_server(&server)?;
-                db::reset_password(&cfg, &server, &username, &host, &password)?;
+                db::reset_password(cfg, &server, &username, &host, &password)?;
                 println!("password actualizado: '{}'@'{}'", username, host);
                 print_secret(&password);
             }
@@ -1746,7 +1759,7 @@ fn main() -> Result<()> {
                 out,
             } => {
                 let server = store.db_server(&server)?;
-                let path = backup::backup(&cfg, &server, &database, &out)?;
+                let path = backup::backup(cfg, &server, &database, &out)?;
                 println!("backup creado: {}", path.display());
             }
             DbSubcommand::Restore {
@@ -1758,13 +1771,13 @@ fn main() -> Result<()> {
             } => {
                 let server = store.db_server(&server)?;
                 if dry_run {
-                    backup::dry_run_restore(&cfg, &server, &database, &dump)?;
+                    backup::dry_run_restore(cfg, &server, &database, &dump)?;
                     println!("dry-run OK: {} <- {}", database, dump.display());
                 } else {
                     if !yes {
                         bail!("restore requiere --yes; usa --dry-run para validar sin aplicar");
                     }
-                    backup::restore(&cfg, &server, &database, &dump)?;
+                    backup::restore(cfg, &server, &database, &dump)?;
                     println!("restore aplicado: {} <- {}", database, dump.display());
                 }
             }
@@ -1789,7 +1802,7 @@ fn main() -> Result<()> {
                     })?;
 
                 if dry_run {
-                    backup::dry_run_restore(&cfg, &server, &database, &dump)?;
+                    backup::dry_run_restore(cfg, &server, &database, &dump)?;
                     println!("dry-run OK: {} <- {}", database, dump.display());
                 } else {
                     if !yes {
@@ -1798,10 +1811,10 @@ fn main() -> Result<()> {
                         );
                     }
                     if !no_pre_backup {
-                        let pre = backup::backup(&cfg, &server, &database, &out_dir)?;
+                        let pre = backup::backup(cfg, &server, &database, &out_dir)?;
                         println!("backup pre-restore: {}", pre.display());
                     }
-                    backup::restore(&cfg, &server, &database, &dump)?;
+                    backup::restore(cfg, &server, &database, &dump)?;
                     println!("restore aplicado: {} <- {}", database, dump.display());
                 }
             }
@@ -1835,17 +1848,18 @@ fn main() -> Result<()> {
                             eprintln!("[skip] {} — {}", grant.server_name, e);
                             errs += 1;
                         }
-                        Ok(server) => match backup::backup(&cfg, &server, &grant.db_name, &out_dir)
-                        {
-                            Ok(path) => {
-                                println!("✓ {} — {}", grant.db_name, path.display());
-                                ok += 1;
+                        Ok(server) => {
+                            match backup::backup(cfg, &server, &grant.db_name, &out_dir) {
+                                Ok(path) => {
+                                    println!("✓ {} — {}", grant.db_name, path.display());
+                                    ok += 1;
+                                }
+                                Err(e) => {
+                                    eprintln!("✗ {} — {}", grant.db_name, e);
+                                    errs += 1;
+                                }
                             }
-                            Err(e) => {
-                                eprintln!("✗ {} — {}", grant.db_name, e);
-                                errs += 1;
-                            }
-                        },
+                        }
                     }
                 }
                 if retention.is_some() || keep.is_some() {
@@ -1892,9 +1906,10 @@ fn main() -> Result<()> {
                 println!("✓ timer desinstalado");
             }
         },
-        Command::Env(cmd) => run_env(&cfg, &store, cmd.command)?,
-        Command::Stack(cmd) => run_stack(&store, cmd.command)?,
-        Command::DeploySsh { key } => deploy::serve_ssh(&cfg, &store, &key)?,
+        Command::Env(cmd) => run_env(cfg, store, cmd.command)?,
+        Command::Stack(cmd) => run_stack(store, cmd.command)?,
+        Command::DeploySsh { key } => deploy::serve_ssh(cfg, store, &key)?,
+        Command::OpsSsh { key } => serve_ops_ssh(cfg, store, &key)?,
         Command::Deploy(cmd) => match cmd.command {
             DeploySubcommand::Setup {
                 client,
@@ -1910,7 +1925,7 @@ fn main() -> Result<()> {
                 networks,
                 aliases,
             } => {
-                let app = find_app(&store, &client, &slug)?;
+                let app = find_app(store, &client, &slug)?;
                 deploy::validate_image_repo(&image)?;
                 if let Some(path) = &health_path
                     && (!path.starts_with('/') || path.chars().any(char::is_whitespace))
@@ -1972,7 +1987,7 @@ fn main() -> Result<()> {
                 image_suffix,
                 command,
             } => {
-                let app = find_app(&store, &client, &slug)?;
+                let app = find_app(store, &client, &slug)?;
                 if store.deploy_target(&app.id)?.is_none() {
                     bail!("configura primero el deploy de la app con `hostingctl deploy setup`");
                 }
@@ -2026,7 +2041,7 @@ fn main() -> Result<()> {
                 );
                 println!(
                     "env extra: {} (opcional, chmod 600)",
-                    deploy::role_env_file(&cfg, &app, &role).display()
+                    deploy::role_env_file(cfg, &app, &role).display()
                 );
             }
             DeploySubcommand::RoleDelete {
@@ -2036,7 +2051,7 @@ fn main() -> Result<()> {
                 yes,
             } => {
                 require_yes(yes, "deploy role-delete")?;
-                let app = find_app(&store, &client, &slug)?;
+                let app = find_app(store, &client, &slug)?;
                 store.delete_deploy_role(&app.id, &role)?;
                 let container = deploy::role_container(&app, &role);
                 deploy::remove_owned_container(&container, &app.id)?;
@@ -2050,13 +2065,13 @@ fn main() -> Result<()> {
                 registry_user,
                 token_stdin,
             } => {
-                let app = find_app(&store, &client, &slug)?;
+                let app = find_app(store, &client, &slug)?;
                 let opts = deploy::Options {
                     actor: local_actor(),
                     registry: deploy::read_registry_auth(registry_user, token_stdin)?,
                     skip_tasks,
                 };
-                deploy::run(&cfg, &store, &app.id, &image_ref, &opts)?;
+                deploy::run(cfg, store, &app.id, &image_ref, &opts)?;
             }
             DeploySubcommand::Rollback {
                 client,
@@ -2065,20 +2080,20 @@ fn main() -> Result<()> {
                 registry_user,
                 token_stdin,
             } => {
-                let app = find_app(&store, &client, &slug)?;
+                let app = find_app(store, &client, &slug)?;
                 let opts = deploy::Options {
                     actor: local_actor(),
                     registry: deploy::read_registry_auth(registry_user, token_stdin)?,
                     skip_tasks,
                 };
-                deploy::rollback(&cfg, &store, &app.id, &opts)?;
+                deploy::rollback(cfg, store, &app.id, &opts)?;
             }
             DeploySubcommand::History {
                 client,
                 slug,
                 limit,
             } => {
-                let app = find_app(&store, &client, &slug)?;
+                let app = find_app(store, &client, &slug)?;
                 match store.deploy_target(&app.id)? {
                     Some(t) => {
                         println!("image:   {}", t.image);
@@ -2120,12 +2135,33 @@ fn main() -> Result<()> {
                     }
                     None => println!("sin deploy configurado\n"),
                 }
-                deploy::print_history(&store, &app.id, limit)?;
+                deploy::print_history(store, &app.id, limit)?;
+            }
+            DeploySubcommand::KeyAdd {
+                name,
+                public_key,
+                apps: _,
+                ops: true,
+            } => {
+                let raw = if Path::new(&public_key).is_file() {
+                    std::fs::read_to_string(&public_key)?
+                } else {
+                    public_key
+                };
+                let public_key = deploy::normalize_public_key(&raw)?;
+                store.put_ops_key(&name, &public_key)?;
+                deploy::sync_authorized_keys(cfg, store)?;
+                println!(
+                    "clave de operación {} autorizada en {}",
+                    name,
+                    cfg.deploy_authorized_keys.display()
+                );
             }
             DeploySubcommand::KeyAdd {
                 name,
                 public_key,
                 apps,
+                ops: false,
             } => {
                 let raw = if Path::new(&public_key).is_file() {
                     std::fs::read_to_string(&public_key)?
@@ -2138,10 +2174,10 @@ fn main() -> Result<()> {
                     let (client, slug) = reference
                         .split_once('/')
                         .ok_or_else(|| color_eyre::eyre::eyre!("usa cliente/app: {reference}"))?;
-                    app_ids.push(find_app(&store, client, slug)?.id);
+                    app_ids.push(find_app(store, client, slug)?.id);
                 }
                 store.put_deploy_key(&name, &public_key, &app_ids)?;
-                deploy::sync_authorized_keys(&cfg, &store)?;
+                deploy::sync_authorized_keys(cfg, store)?;
                 println!(
                     "clave {} autorizada para {} en {}",
                     name,
@@ -2151,13 +2187,18 @@ fn main() -> Result<()> {
             }
             DeploySubcommand::KeyList => {
                 for key in store.list_deploy_keys()? {
-                    println!("{}\t{}\t{}", key.name, key.apps.join(","), key.public_key);
+                    let apps = if key.scope == "ops" {
+                        "(ops)".to_string()
+                    } else {
+                        key.apps.join(",")
+                    };
+                    println!("{}\t{}\t{}", key.name, apps, key.public_key);
                 }
             }
             DeploySubcommand::KeyDelete { name, yes } => {
                 require_yes(yes, "deploy key-delete")?;
                 store.delete_deploy_key(&name)?;
-                deploy::sync_authorized_keys(&cfg, &store)?;
+                deploy::sync_authorized_keys(cfg, store)?;
                 println!("clave {} eliminada", name);
             }
         },
@@ -2184,8 +2225,8 @@ fn main() -> Result<()> {
             } => {
                 let apply_caddy = !no_apply_caddy;
                 let summary = wp::provision(
-                    &cfg,
-                    &store,
+                    cfg,
+                    store,
                     wp::ProvisionOptions {
                         client,
                         slug,
@@ -2260,7 +2301,7 @@ fn main() -> Result<()> {
                 );
                 if !no_apply_caddy {
                     caddy::apply(
-                        &cfg,
+                        cfg,
                         &store.list_apps()?,
                         &store.list_domain_aliases()?,
                         !no_reload_caddy,
@@ -2997,7 +3038,131 @@ fn env_apply(cfg: &Config, store: &Store, app: &HostingApp, skip_tasks: bool) ->
     deploy::redeploy(cfg, store, &app.id, &opts)
 }
 
+/// Quién actúa por una clave de operación (`ssh-ops:<clave>`); vacío en local.
+static OPS_ACTOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Lo que una clave `ops` puede pedir por SSH. Nada que imprima un secreto
+/// (`env get`, `--reveal`, `stack secret get`), nada que abra una shell, un
+/// editor o un archivo del servidor (`app exec/shell`, `edit`, `import`), y no
+/// `app logs`: los logs de una app pueden traer tokens o datos de clientes.
+fn ops_allows(command: &Command) -> bool {
+    match command {
+        Command::Status => true,
+        Command::Doctor { command, .. } => matches!(
+            command,
+            None | Some(DoctorSubcommand::Auto {
+                command: AutoDoctorSubcommand::Status
+            })
+        ),
+        Command::App(cmd) => matches!(
+            cmd.command,
+            AppSubcommand::List | AppSubcommand::Health { .. } | AppSubcommand::AliasList { .. }
+        ),
+        Command::Deploy(cmd) => matches!(
+            cmd.command,
+            DeploySubcommand::History { .. } | DeploySubcommand::Rollback { .. }
+        ),
+        Command::Env(cmd) => match &cmd.command {
+            EnvSubcommand::List { reveal, .. } => !reveal,
+            EnvSubcommand::Set { .. }
+            | EnvSubcommand::Unset { .. }
+            | EnvSubcommand::Status { .. }
+            | EnvSubcommand::Apply { .. }
+            | EnvSubcommand::History { .. }
+            | EnvSubcommand::Restore { .. } => true,
+            EnvSubcommand::Get { .. }
+            | EnvSubcommand::Edit { .. }
+            | EnvSubcommand::Import { .. } => false,
+        },
+        Command::Stack(cmd) => match &cmd.command {
+            StackSubcommand::List
+            | StackSubcommand::Check { .. }
+            | StackSubcommand::Status { .. }
+            | StackSubcommand::Apply { .. } => true,
+            StackSubcommand::Env { command } => match command {
+                StackEnvSubcommand::List { reveal, .. } => !reveal,
+                StackEnvSubcommand::Set { .. }
+                | StackEnvSubcommand::Unset { .. }
+                | StackEnvSubcommand::History { .. }
+                | StackEnvSubcommand::Restore { .. } => true,
+                StackEnvSubcommand::Get { .. }
+                | StackEnvSubcommand::Edit { .. }
+                | StackEnvSubcommand::Import { .. } => false,
+            },
+            StackSubcommand::Secret { command } => matches!(
+                command,
+                StackSecretSubcommand::List { .. }
+                    | StackSecretSubcommand::Set { .. }
+                    | StackSecretSubcommand::History { .. }
+            ),
+            StackSubcommand::Add { .. } | StackSubcommand::Delete { .. } => false,
+        },
+        Command::Image(cmd) => matches!(
+            cmd.command,
+            ImageSubcommand::Prune { .. }
+                | ImageSubcommand::AutoPrune {
+                    command: AutoPruneSubcommand::Status
+                }
+        ),
+        Command::AutoUpdate(cmd) => matches!(cmd.command, AutoUpdateSubcommand::Status),
+        _ => false,
+    }
+}
+
+/// Entrada de una clave `ops`: interpreta SSH_ORIGINAL_COMMAND con la misma CLI,
+/// lo ejecuta solo si está en `ops_allows` y lo deja en el journal (sin valores).
+fn serve_ops_ssh(cfg: &Config, store: &Store, key: &str) -> Result<()> {
+    if store.key_scope(key)?.as_deref() != Some("ops") {
+        bail!("la clave `{key}` no es una clave de operación");
+    }
+    let raw = std::env::var("SSH_ORIGINAL_COMMAND").map_err(|_| {
+        eyre!("uso: ssh <servidor> \"status\" (o doctor, env list <cliente> <app>, ...)")
+    })?;
+    let cli = Cli::try_parse_from(std::iter::once("hostingctl").chain(raw.split_whitespace()))
+        .map_err(|e| eyre!("{e}"))?;
+    let allowed = ops_allows(&cli.command);
+    events::emit(
+        &events::Event::new(
+            "ops",
+            if allowed {
+                events::Priority::Info
+            } else {
+                events::Priority::Warning
+            },
+            format!(
+                "hostingctl ops {key} {}: {}",
+                if allowed { "run" } else { "denied" },
+                redact_command(&raw)
+            ),
+        )
+        .field("KEY", key)
+        .field("ALLOWED", allowed.to_string()),
+    );
+    if !allowed {
+        bail!(
+            "la clave de operación `{key}` no puede ejecutar `{}`; ver `hostingctl deploy key-add --help`",
+            redact_command(&raw)
+        );
+    }
+    let _ = OPS_ACTOR.set(format!("ssh-ops:{key}"));
+    run_command(cfg, store, cli.command)
+}
+
+/// El comando sin valores: `env set c a CLAVE=valor` → `env set c a CLAVE=…`.
+fn redact_command(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|word| match word.split_once('=') {
+            Some((name, _)) => format!("{name}=…"),
+            None => word.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn local_actor() -> String {
+    if let Some(actor) = OPS_ACTOR.get() {
+        return actor.clone();
+    }
     std::env::var("SUDO_USER")
         .or_else(|_| std::env::var("USER"))
         .map(|user| format!("local:{user}"))
@@ -3086,6 +3251,73 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    fn ops(line: &str) -> bool {
+        let cli = Cli::try_parse_from(std::iter::once("hostingctl").chain(line.split_whitespace()))
+            .unwrap_or_else(|e| panic!("{line}: {e}"));
+        ops_allows(&cli.command)
+    }
+
+    #[test]
+    fn ops_keys_operate_without_seeing_secrets() {
+        for allowed in [
+            "status",
+            "doctor",
+            "doctor --no-sites",
+            "doctor auto status",
+            "app list",
+            "app health nubit vinka",
+            "deploy history nubit vinka",
+            "deploy rollback nubit vinka",
+            "env list nubit vinka",
+            "env status nubit vinka",
+            "env set nubit vinka LOG_LEVEL=debug",
+            "env set nubit vinka APP_SECRET --generate",
+            "env unset nubit vinka OLD",
+            "env apply nubit vinka",
+            "env history nubit vinka",
+            "stack status efact",
+            "stack check efact",
+            "stack apply efact --dry-run",
+            "stack env list efact",
+            "stack secret list efact",
+            "image prune",
+            "auto-update status",
+        ] {
+            assert!(ops(allowed), "debería permitir `{allowed}`");
+        }
+        for denied in [
+            "env list nubit vinka --reveal",
+            "env get nubit vinka APP_SECRET",
+            "env edit nubit vinka",
+            "env import nubit vinka /etc/shadow",
+            "stack env list efact --reveal",
+            "stack env get efact MYSQL_PASSWORD",
+            "stack secret get efact db_pass",
+            "app logs nubit vinka",
+            "app shell nubit vinka",
+            "doctor auto disable",
+            "auto-update disable",
+            "deploy key-list",
+            "deploy key-add x --public-key k --ops",
+            "db backup-list",
+            "tui",
+            "update",
+            "export",
+            "deploy-ssh --key x",
+            "ops-ssh --key x",
+        ] {
+            assert!(!ops(denied), "debería negar `{denied}`");
+        }
+    }
+
+    #[test]
+    fn ops_commands_are_logged_without_values() {
+        assert_eq!(
+            redact_command("env set nubit vinka  API_KEY=abc LOG=1"),
+            "env set nubit vinka API_KEY=… LOG=…"
+        );
+    }
 
     #[test]
     fn cli_defines_ssh_and_alias_subcommands() {

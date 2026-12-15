@@ -293,6 +293,26 @@ hostingctl deploy key-add gha-vinka --public-key gha-vinka.pub --app vinka/web
 
 La clave queda en `deploy_authorized_keys` (por defecto `/root/.ssh/authorized_keys`) con `restrict` y un comando forzado: solo puede pedir `deploy`, `rollback` o `history` (los dos primeros aceptan `--skip-tasks`), solo para las apps indicadas y solo con imágenes del repositorio configurado. Recomendado en `sshd_config`: `PermitRootLogin forced-commands-only`.
 
+### Clave de operación para agentes
+
+Para que un agente (p. ej. Claude) opere el servidor sin root ni ver secretos:
+
+```sh
+ssh-keygen -t ed25519 -f ~/.ssh/hostingctl_ops -C hostingctl-ops    # en la máquina del agente
+hostingctl deploy key-add claude --ops --public-key ~/hostingctl_ops.pub
+ssh -i ~/.ssh/hostingctl_ops root@servidor "doctor --no-sites"
+ssh -i ~/.ssh/hostingctl_ops root@servidor "env status nubit vinka"
+```
+
+Va a la misma sección de `authorized_keys`, con `restrict` y el comando forzado `hostingctl ops-ssh`, que interpreta el comando pedido con la CLI normal y solo ejecuta estos:
+
+- `status`, `doctor` (y `doctor auto status`), `app list|health|alias-list`, `deploy history|rollback`.
+- `env list|status|set|unset|apply|history|restore` y `stack list|check|status|apply`, `stack env list|set|unset|history|restore`, `stack secret list|set|history`: escriben valores pero no los muestran.
+- `image prune`, `auto-update status`, `image auto-prune status`.
+
+Nunca: `env get`, `--reveal`, `stack env get`, `stack secret get`, `edit`, `import` (leería un archivo del servidor), `app exec|shell|logs` (los logs pueden traer tokens o datos de clientes), ni nada que cree o borre clientes, apps, bases o claves. Cada intento queda en el journal (`journalctl -t hostingctl`, `HOSTINGCTL_EVENT=ops`, sin los valores de `CLAVE=valor`) y llega a SigNoz; el historial de deploys lo marca como `ssh-ops:<clave>`. Sin pty, lo que pide confirmación (`stack apply`) necesita `--yes` o `--dry-run`.
+
+
 Guarda la clave privada como secret `DEPLOY_SSH_KEY` del repo (u org) y la línea de `ssh-keyscan -t ed25519 <host>` como `VPS_KNOWN_HOST`.
 
 ### Workflow
