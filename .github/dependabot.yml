@@ -1,0 +1,20 @@
+# Weekly updates for every ecosystem of the repository (SGSI baseline). One PR per ecosystem for minor and patch
+# updates; a major update still gets its own PR to be read on its own. Security alerts open their PRs on their own,
+# outside this schedule.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      cargo:
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
