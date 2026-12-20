@@ -96,6 +96,14 @@ pub struct OffsiteConfig {
     pub keep_weekly: u32,
     #[serde(default = "default_keep_monthly")]
     pub keep_monthly: u32,
+    /// Tope de subida en MB/s para no saturar el enlace del servidor (0 = sin tope).
+    /// Solo S3.
+    #[serde(default)]
+    pub upload_limit_mb: u32,
+    /// Comando de shell que corre antes de cada respaldo, p. ej. un `mysqldump`
+    /// a una carpeta respaldada. Si falla, no se respalda.
+    #[serde(default)]
+    pub pre_command: String,
 }
 
 impl Default for OffsiteConfig {
@@ -116,6 +124,8 @@ impl Default for OffsiteConfig {
             keep_daily: default_keep_daily(),
             keep_weekly: default_keep_weekly(),
             keep_monthly: default_keep_monthly(),
+            upload_limit_mb: 0,
+            pre_command: String::new(),
         }
     }
 }
@@ -232,6 +242,18 @@ impl OffsiteConfig {
                     "enable_virtual_host_style".to_string(),
                     (!self.path_style).to_string(),
                 );
+                if self.upload_limit_mb > 0 {
+                    // "ancho de banda,ráfaga": cada paquete tiene que caber en la
+                    // ráfaga o la subida falla; la media sigue siendo el tope.
+                    let burst = self
+                        .upload_limit_mb
+                        .saturating_mul(2)
+                        .max(THROTTLE_MIN_BURST_MIB);
+                    options.insert(
+                        "throttle".to_string(),
+                        format!("{}MiB,{burst}MiB", self.upload_limit_mb),
+                    );
+                }
                 BackendOptions::default()
                     .repository("opendal:s3")
                     .options(options)
@@ -329,11 +351,25 @@ pub fn init(cfg: &OffsiteConfig, password: &str) -> Result<()> {
     repo.init(
         &Credentials::Password(password.to_string()),
         &KeyOptions::default(),
-        &ConfigOptions::default(),
+        &repo_config(),
     )
     .map_err(|e| eyre!("{e}"))
     .wrap_err("inicializando el repositorio")?;
     Ok(())
+}
+
+/// Tope de tamaño de los paquetes del repositorio. rustic los agranda con el
+/// repositorio sin límite; el tope del ancho de banda necesita que cada paquete
+/// quepa en su ráfaga (`THROTTLE_MIN_BURST_MIB`).
+const PACK_SIZE_LIMIT: &str = "256MiB";
+const THROTTLE_MIN_BURST_MIB: u32 = 512;
+
+fn repo_config() -> ConfigOptions {
+    // ByteSize no se reexporta: las opciones se leen como las escribe rustic.
+    toml::from_str(&format!(
+        "set-datapack-size-limit = \"{PACK_SIZE_LIMIT}\"\nset-treepack-size-limit = \"{PACK_SIZE_LIMIT}\"\n"
+    ))
+    .expect("opciones del repositorio válidas")
 }
 
 /// Comprueba que `password` abre el repositorio existente.
@@ -374,13 +410,17 @@ pub fn run(cfg: &OffsiteConfig, dry_run: bool) -> Result<RunReport> {
     if !problems.is_empty() {
         bail!("respaldo incompleto: {}", problems.join(", "));
     }
+    let _lock = RepoLock::acquire()?;
+    let started = Instant::now();
+    // Antes de mirar las carpetas: el comando puede crear la de su volcado.
+    if !dry_run {
+        run_pre_command(cfg)?;
+    }
     for path in &cfg.paths {
         if !Path::new(path).exists() {
             bail!("{path} no existe");
         }
     }
-    let _lock = RepoLock::acquire()?;
-    let started = Instant::now();
     let repo = open(cfg)?.to_indexed_ids().map_err(|e| eyre!("{e}"))?;
 
     let mut opts = BackupOptions::default();
@@ -414,6 +454,24 @@ pub fn run(cfg: &OffsiteConfig, dry_run: bool) -> Result<RunReport> {
         forgotten,
         seconds: started.elapsed().as_secs(),
     })
+}
+
+/// Corre `pre_command` con `umask 077`: un volcado de base de datos queda
+/// legible solo por root.
+fn run_pre_command(cfg: &OffsiteConfig) -> Result<()> {
+    let command = cfg.pre_command.trim();
+    if command.is_empty() {
+        return Ok(());
+    }
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("umask 077; {command}"))
+        .status()
+        .wrap_err("ejecutando el comando previo al respaldo")?;
+    if !status.success() {
+        bail!("el comando previo al respaldo falló ({status}); no se respaldó");
+    }
+    Ok(())
 }
 
 /// Borra (solo la referencia) los snapshots de este servidor que la retención
@@ -559,6 +617,107 @@ impl RepoLock {
 impl Drop for RepoLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Horas sin un respaldo correcto a partir de las cuales el estado es una falla:
+/// el timer es diario, así que 36 h es una noche perdida más margen.
+pub const STALE_HOURS: i64 = 36;
+
+/// Resultado del último respaldo real, en `data_dir/offsite-status.toml`. La TUI,
+/// `backup auto status` y el doctor diario lo leen sin abrir el repositorio.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LastRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub ok_snapshot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub error: String,
+}
+
+/// Cómo está el respaldo según el último resultado.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Health {
+    /// Todavía no corrió ni falló.
+    NoRunsYet,
+    Fresh {
+        hours: i64,
+    },
+    /// El último correcto es demasiado viejo, o nunca hubo uno y ya falló.
+    Stale {
+        hours: Option<i64>,
+        error: String,
+    },
+}
+
+impl LastRun {
+    pub fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join("offsite-status.toml")
+    }
+
+    pub fn load(data_dir: &Path) -> Self {
+        fs::read_to_string(Self::path(data_dir))
+            .ok()
+            .and_then(|raw| toml::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Guarda el resultado de un respaldo; un fallo conserva el último correcto.
+    pub fn record(data_dir: &Path, result: &Result<RunReport>) -> Result<()> {
+        let mut last = Self::load(data_dir);
+        let now = chrono::Utc::now();
+        match result {
+            Ok(report) => {
+                last.ok_at = Some(now);
+                last.ok_snapshot = report.snapshot.clone();
+                last.error_at = None;
+                last.error.clear();
+            }
+            Err(err) => {
+                last.error_at = Some(now);
+                last.error = format!("{err:#}");
+            }
+        }
+        fs::create_dir_all(data_dir).ok();
+        let path = Self::path(data_dir);
+        fs::write(&path, toml::to_string(&last)?)
+            .wrap_err_with(|| format!("escribiendo {}", path.display()))
+    }
+
+    pub fn health(&self, now: chrono::DateTime<chrono::Utc>) -> Health {
+        let hours = self.ok_at.map(|at| (now - at).num_hours());
+        match hours {
+            Some(h) if h < STALE_HOURS => Health::Fresh { hours: h },
+            None if self.error_at.is_none() => Health::NoRunsYet,
+            _ => Health::Stale {
+                hours,
+                error: self.error.clone(),
+            },
+        }
+    }
+}
+
+impl Health {
+    /// Una línea para la TUI, `backup auto status` y el doctor.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::NoRunsYet => "todavía no hay respaldos".to_string(),
+            Self::Fresh { hours } => format!("último respaldo correcto hace {hours} h"),
+            Self::Stale { hours, error } => {
+                let since = match hours {
+                    Some(h) => format!("sin respaldo correcto hace {h} h"),
+                    None => "ningún respaldo correcto todavía".to_string(),
+                };
+                if error.is_empty() {
+                    since
+                } else {
+                    format!("{since}; último error: {}", crate::events::short(error))
+                }
+            }
+        }
     }
 }
 
@@ -741,6 +900,100 @@ mod tests {
         );
         let back: OffsiteConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn upload_limit_becomes_opendal_throttle() {
+        let mut cfg = s3();
+        assert!(!cfg.backend_options().options.contains_key("throttle"));
+        cfg.upload_limit_mb = 20;
+        assert_eq!(
+            cfg.backend_options()
+                .options
+                .get("throttle")
+                .map(String::as_str),
+            Some("20MiB,512MiB")
+        );
+        cfg.upload_limit_mb = 400;
+        assert_eq!(
+            cfg.backend_options()
+                .options
+                .get("throttle")
+                .map(String::as_str),
+            Some("400MiB,800MiB")
+        );
+    }
+
+    #[test]
+    fn new_repositories_cap_the_pack_size() {
+        let opts = repo_config();
+        assert_eq!(
+            opts.set_datapack_size_limit.map(|b| b.as_u64()),
+            Some(256 * 1024 * 1024)
+        );
+        assert_eq!(
+            opts.set_treepack_size_limit.map(|b| b.as_u64()),
+            Some(256 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn failing_pre_command_stops_the_backup() {
+        let mut cfg = s3();
+        cfg.pre_command = "exit 3".into();
+        let err = run_pre_command(&cfg).unwrap_err().to_string();
+        assert!(err.contains("no se respaldó"), "{err}");
+        cfg.pre_command = "true".into();
+        run_pre_command(&cfg).unwrap();
+        cfg.pre_command = " ".into();
+        run_pre_command(&cfg).unwrap();
+    }
+
+    #[test]
+    fn health_goes_stale_after_a_missed_night() {
+        let now = chrono::Utc::now();
+        let mut last = LastRun::default();
+        assert_eq!(last.health(now), Health::NoRunsYet);
+        last.error_at = Some(now);
+        last.error = "bucket no existe".into();
+        assert!(matches!(
+            last.health(now),
+            Health::Stale { hours: None, .. }
+        ));
+        last.ok_at = Some(now - chrono::Duration::hours(30));
+        assert_eq!(last.health(now), Health::Fresh { hours: 30 });
+        last.ok_at = Some(now - chrono::Duration::hours(40));
+        let stale = last.health(now);
+        assert!(matches!(
+            stale,
+            Health::Stale {
+                hours: Some(40),
+                ..
+            }
+        ));
+        assert!(stale.describe().contains("bucket no existe"));
+    }
+
+    #[test]
+    fn last_run_keeps_the_last_success_when_a_run_fails() {
+        let dir = std::env::temp_dir().join(format!("hctl-last-{}", std::process::id()));
+        let ok: Result<RunReport> = Ok(RunReport {
+            snapshot: "abc".into(),
+            files: 1,
+            bytes: 1,
+            added: 1,
+            forgotten: 0,
+            seconds: 1,
+        });
+        LastRun::record(&dir, &ok).unwrap();
+        LastRun::record(&dir, &Err(eyre!("sin red"))).unwrap();
+        let last = LastRun::load(&dir);
+        assert_eq!(last.ok_snapshot, "abc");
+        assert!(last.ok_at.is_some());
+        assert_eq!(last.error, "sin red");
+        LastRun::record(&dir, &ok).unwrap();
+        assert!(LastRun::load(&dir).error.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

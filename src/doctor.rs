@@ -84,6 +84,10 @@ pub fn run(cfg: &Config, store: &Store) -> Result<Vec<Check>> {
         }
     }
 
+    if let Some(check) = offsite_check(cfg) {
+        checks.push(check);
+    }
+
     // ── SSH checks ──────────────────────────────────────────────────────
     for user in store.list_ssh_users()? {
         // ¿Shell existe en el sistema?
@@ -104,6 +108,29 @@ pub fn run(cfg: &Config, store: &Store) -> Result<Vec<Check>> {
     }
 
     Ok(checks)
+}
+
+/// Respaldo fuera del servidor: solo si hay un repositorio inicializado. Falla
+/// si el timer está apagado o si pasó más de una noche sin un respaldo correcto;
+/// el doctor diario lo manda a SigNoz.
+fn offsite_check(cfg: &Config) -> Option<Check> {
+    let off = cfg.offsite.as_ref().filter(|o| !o.password.is_empty())?;
+    let name = "Respaldo offsite";
+    let timer = crate::schedule::job_status(&crate::schedule::OFFSITE_BACKUP)
+        .map(|s| s.enabled)
+        .unwrap_or(false);
+    let health = crate::offsite::LastRun::load(&cfg.data_dir).health(Utc::now());
+    let detail = format!("{} ({})", health.describe(), off.location());
+    Some(if !timer {
+        Check::fail(
+            name,
+            format!("respaldo automático inactivo: hostingctl backup auto enable; {detail}"),
+        )
+    } else if matches!(health, crate::offsite::Health::Stale { .. }) {
+        Check::fail(name, detail)
+    } else {
+        Check::ok(name, detail)
+    })
 }
 
 // ── Sitios: DNS y certificados ─────────────────────────────────────────────

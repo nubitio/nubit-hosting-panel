@@ -734,6 +734,8 @@ struct TuiState {
     /// Respaldo fuera del servidor (`[offsite]` de config.toml) y si su timer está activo.
     offsite: Option<offsite::OffsiteConfig>,
     offsite_timer: bool,
+    /// Resultado del último respaldo real (`offsite-status.toml`).
+    offsite_last: offsite::LastRun,
 }
 
 impl TuiState {
@@ -774,6 +776,7 @@ impl TuiState {
             stacks_table: TableState::default(),
             offsite: cfg.offsite.clone(),
             offsite_timer: offsite_timer_enabled(),
+            offsite_last: offsite::LastRun::load(&cfg.data_dir),
             apps,
         };
         s.refresh_container_status();
@@ -802,6 +805,7 @@ impl TuiState {
     /// Relee `[offsite]` del disco: `backup init` (un proceso aparte) guarda la contraseña.
     fn refresh_offsite(&mut self) {
         if let Ok(cfg) = Config::load_or_create() {
+            self.offsite_last = offsite::LastRun::load(&cfg.data_dir);
             self.offsite = cfg.offsite;
         }
         self.offsite_timer = offsite_timer_enabled();
@@ -845,14 +849,21 @@ impl TuiState {
                 style,
                 FormField::opt("Carpeta (tipo local)", "/mnt/backups/hostingctl")
                     .prefill(&current.local_path),
-                FormField::req("Carpetas a respaldar", "/var/vmail, /etc")
-                    .prefill(&current.paths.join(", ")),
+                FormField::req(
+                    "Carpetas a respaldar",
+                    "/var/vmail, /var/www, /etc, /var/backups/hostingctl",
+                )
+                .prefill(&current.paths.join(", ")),
                 FormField::opt("Excluir", "xapian-indexes, *.tmp")
                     .prefill(&current.excludes.join(", ")),
                 FormField::req("Retención diarios/semanales/mensuales", "7/4/6").prefill(&format!(
                     "{}/{}/{}",
                     current.keep_daily, current.keep_weekly, current.keep_monthly
                 )),
+                FormField::req("Tope de subida MB/s (0 = sin tope)", "20")
+                    .prefill(&current.upload_limit_mb.to_string()),
+                FormField::opt("Antes de respaldar (comando)", PRE_COMMAND_HINT)
+                    .prefill(&current.pre_command),
             ],
             focus: 0,
             kind: FormKind::OffsiteStorage,
@@ -3284,6 +3295,10 @@ fn saved_message(changes: &envfile::Diff) -> String {
     }
 }
 
+/// Volcado de MariaDB/MySQL (bases de ISPConfig incluidas) a una carpeta que
+/// entra en el respaldo.
+const PRE_COMMAND_HINT: &str = "mkdir -p /var/backups/hostingctl && mysqldump --defaults-file=/etc/mysql/debian.cnf --single-transaction --routines --events --all-databases > /var/backups/hostingctl/mysql.sql";
+
 const PATH_STYLE: &str = "endpoint/bucket (SeaweedFS, MinIO, Wasabi)";
 const VIRTUAL_HOST: &str = "bucket.endpoint";
 
@@ -3315,6 +3330,10 @@ fn offsite_from_form(
     let kind = offsite::StorageKind::parse(&data[0]).map_err(|e| e.to_string())?;
     let (keep_daily, keep_weekly, keep_monthly) = parse_retention(&data[11])
         .ok_or_else(|| "retención: tres números, p. ej. 7/4/6".to_string())?;
+    let upload_limit_mb = data[12]
+        .trim()
+        .parse()
+        .map_err(|_| "tope de subida: un número de MB/s, 0 = sin tope".to_string())?;
     let off = offsite::OffsiteConfig {
         kind,
         endpoint: data[1].clone(),
@@ -3339,6 +3358,8 @@ fn offsite_from_form(
         keep_daily,
         keep_weekly,
         keep_monthly,
+        upload_limit_mb,
+        pre_command: data[13].trim().to_string(),
     };
     // backup_problems ya incluye los del almacenamiento; sin inicializar es normal aquí.
     let problems: Vec<String> = off
@@ -4738,6 +4759,7 @@ fn draw_offsite_summary(frame: &mut Frame, state: &TuiState, area: Rect) {
                     )),
                     Span::styled("   b: respaldar ahora   s: snapshots", dim),
                 ]),
+                last_run_line(&state.offsite_last, !off.password.is_empty()),
             ]
         }
     };
@@ -4749,6 +4771,20 @@ fn draw_offsite_summary(frame: &mut Frame, state: &TuiState, area: Rect) {
         ),
         area,
     );
+}
+
+/// El último respaldo: verde si es reciente, rojo si pasó una noche sin uno.
+fn last_run_line(last: &offsite::LastRun, initialized: bool) -> Line<'static> {
+    let health = last.health(chrono::Utc::now());
+    let color = match health {
+        offsite::Health::Fresh { .. } => Color::Green,
+        offsite::Health::Stale { .. } => Color::Red,
+        offsite::Health::NoRunsYet => Color::DarkGray,
+    };
+    if !initialized && health == offsite::Health::NoRunsYet {
+        return Line::from("");
+    }
+    Line::from(Span::styled(health.describe(), Style::default().fg(color)))
 }
 
 fn draw_ssh(frame: &mut Frame, state: &mut TuiState, area: Rect) {
@@ -5901,6 +5937,8 @@ mod tests {
             "/var/vmail, /etc",
             "xapian-indexes",
             "7/4/6",
+            "0",
+            "",
         ]
         .iter()
         .map(|v| v.to_string())
@@ -5945,6 +5983,26 @@ mod tests {
             offsite_from_form(&data, None)
                 .unwrap_err()
                 .contains("retención")
+        );
+        data[11] = "7/4/6".into();
+        data[12] = "rápido".into();
+        assert!(
+            offsite_from_form(&data, None)
+                .unwrap_err()
+                .contains("tope de subida")
+        );
+    }
+
+    #[test]
+    fn storage_form_reads_upload_limit_and_pre_command() {
+        let mut data = storage_form("s");
+        data[12] = " 20 ".into();
+        data[13] = "  mysqldump --all-databases > /var/backups/hostingctl/mysql.sql ".into();
+        let off = offsite_from_form(&data, None).unwrap();
+        assert_eq!(off.upload_limit_mb, 20);
+        assert_eq!(
+            off.pre_command,
+            "mysqldump --all-databases > /var/backups/hostingctl/mysql.sql"
         );
     }
 

@@ -568,7 +568,9 @@ snapshots y `t` activa o desactiva el respaldo automático. Lo mismo por CLI:
 printf '%s\n' "$SECRET" | hostingctl backup storage set \
   --endpoint https://s3.us-central-1.wasabisys.com --region us-central-1 \
   --bucket nubit-backups --prefix "$(hostname)" --access-key-id AKIA... --secret-stdin \
-  --paths /var/vmail --exclude xapian-indexes
+  --paths /var/vmail,/var/www,/etc,/var/backups/hostingctl --exclude xapian-indexes \
+  --upload-limit 20 \
+  --pre-command 'mkdir -p /var/backups/hostingctl && mysqldump --defaults-file=/etc/mysql/debian.cnf --single-transaction --routines --events --all-databases > /var/backups/hostingctl/mysql.sql'
 hostingctl backup storage test     # conexión y estado del repositorio
 hostingctl backup init             # crea el repositorio y muestra su contraseña UNA vez
 hostingctl backup run              # respaldar ahora (--dry-run: solo contar)
@@ -592,7 +594,20 @@ hostingctl backup auto status
 - **Un respaldo a la vez**: el respaldo, la poda y la verificación toman un lock (`/run/lock/hostingctl-offsite.lock`).
   El primer respaldo de un servidor grande tarda horas; conviene lanzarlo con el timer
   (`systemctl start hostingctl-offsite-backup`) y no desde la TUI. Logs: `journalctl -u hostingctl-offsite-backup`.
+- **Directo al almacenamiento**: los datos se trocean, comprimen y cifran en memoria y se suben por paquetes; no se
+  arma una copia en el disco. En el disco solo queda la caché de rustic (`/root/.cache/rustic`): el listado de
+  carpetas y el índice, unos cientos de MB para un millón de archivos.
+- **Sin molestar al servicio**: los timers corren con `Nice=19`, `IOSchedulingClass=idle` y pesos de CPU y E/S bajos;
+  el correo y las webs tienen prioridad cuando hay competencia. `--upload-limit 20` limita la subida a 20 MB/s de
+  media (0 = sin tope; solo S3). Los repositorios nuevos limitan sus paquetes a 256 MiB para que el tope funcione.
+- **Bases de datos**: copiar los archivos de MariaDB en uso no sirve. `--pre-command` corre un comando antes de cada
+  respaldo (con `umask 077`); si falla, no se respalda. El ejemplo de arriba vuelca todas las bases (en ISPConfig,
+  `dbispconfig` tiene las cuentas, contraseñas y alias de correo) a `/var/backups/hostingctl`, que entra en el
+  respaldo. Usa `--defaults-file` y no pongas contraseñas en el comando: `backup storage show` lo muestra.
 - Cada respaldo deja un evento `backup.offsite` en el journal (`HOSTINGCTL_RESULT=ok|error`) para alertar en SigNoz.
+- **Si deja de respaldar**: el último resultado queda en `offsite-status.toml` (en la carpeta de datos). La TUI y
+  `backup auto status` lo muestran en rojo cuando pasan más de 36 h sin un respaldo correcto, y el `doctor` diario
+  falla (y avisa a SigNoz) en ese caso o si el respaldo automático está apagado.
 
 **Wasabi**: crea un bucket por región y una clave de acceso con una política limitada a ese bucket
 (`s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`); un prefijo por servidor (`--prefix`).

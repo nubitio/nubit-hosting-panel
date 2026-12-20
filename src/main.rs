@@ -487,6 +487,7 @@ struct BackupCommand {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum BackupSubcommand {
     /// Dónde se guarda el respaldo y qué carpetas incluye
     Storage {
@@ -575,6 +576,12 @@ enum StorageSubcommand {
         keep_weekly: Option<u32>,
         #[arg(long)]
         keep_monthly: Option<u32>,
+        /// Tope de subida en MB/s (0 = sin tope)
+        #[arg(long)]
+        upload_limit: Option<u32>,
+        /// Comando de shell antes de cada respaldo (p. ej. un mysqldump); "" lo quita
+        #[arg(long)]
+        pre_command: Option<String>,
     },
     /// Probar la conexión y el repositorio
     Test,
@@ -3436,6 +3443,22 @@ fn print_offsite(off: &offsite::OffsiteConfig) {
         "retención:      {} diarios, {} semanales, {} mensuales",
         off.keep_daily, off.keep_weekly, off.keep_monthly
     );
+    println!(
+        "tope de subida: {}",
+        if off.upload_limit_mb == 0 {
+            "sin tope".to_string()
+        } else {
+            format!("{} MB/s", off.upload_limit_mb)
+        }
+    );
+    println!(
+        "antes:          {}",
+        if off.pre_command.trim().is_empty() {
+            "-"
+        } else {
+            off.pre_command.as_str()
+        }
+    );
 }
 
 fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
@@ -3463,6 +3486,8 @@ fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
                 keep_daily,
                 keep_weekly,
                 keep_monthly,
+                upload_limit,
+                pre_command,
             } => {
                 let mut next = cfg.clone();
                 let off = next.offsite.get_or_insert_with(Default::default);
@@ -3507,6 +3532,12 @@ fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
                 }
                 if let Some(v) = keep_monthly {
                     off.keep_monthly = v;
+                }
+                if let Some(v) = upload_limit {
+                    off.upload_limit_mb = v;
+                }
+                if let Some(v) = pre_command {
+                    off.pre_command = v.trim().to_string();
                 }
                 let off = off.clone();
                 next.save()?;
@@ -3575,6 +3606,9 @@ fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
             let result = offsite::run(&off, dry_run);
             if !dry_run {
                 offsite::emit(&off, &result);
+                if let Err(e) = offsite::LastRun::record(&cfg.data_dir, &result) {
+                    eprintln!("aviso: no se guardó el estado del respaldo: {e:#}");
+                }
             }
             let r = result?;
             println!(
@@ -3684,6 +3718,13 @@ fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
                 println!("✓ respaldo automático desactivado");
             }
             AutoBackupSubcommand::Status => {
+                let health = offsite::LastRun::load(&cfg.data_dir).health(chrono::Utc::now());
+                let mark = if matches!(health, offsite::Health::Stale { .. }) {
+                    "✗"
+                } else {
+                    "✓"
+                };
+                println!("{mark} {}", health.describe());
                 for job in [&schedule::OFFSITE_BACKUP, &schedule::OFFSITE_PRUNE] {
                     let s = schedule::job_status(job)?;
                     println!(
