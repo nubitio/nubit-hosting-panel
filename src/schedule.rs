@@ -16,6 +16,18 @@ pub const BACKUP: Job = Job {
     randomized_delay_secs: 300,
 };
 
+pub const OFFSITE_BACKUP: Job = Job {
+    name: "hostingctl-offsite-backup",
+    description: "Offsite backup (rustic)",
+    randomized_delay_secs: 900,
+};
+
+pub const OFFSITE_PRUNE: Job = Job {
+    name: "hostingctl-offsite-prune",
+    description: "Offsite backup prune (rustic)",
+    randomized_delay_secs: 900,
+};
+
 pub const UPDATE: Job = Job {
     name: "hostingctl-update",
     description: "Auto-update",

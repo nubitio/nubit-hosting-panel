@@ -41,6 +41,9 @@ pub struct Config {
     /// authorized_keys donde hostingctl gestiona las claves de deploy.
     #[serde(default = "default_deploy_authorized_keys")]
     pub deploy_authorized_keys: PathBuf,
+    /// Respaldo de carpetas fuera del servidor (rustic): `hostingctl backup`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offsite: Option<crate::offsite::OffsiteConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +102,7 @@ impl Config {
             deploy_env_dir: default_deploy_env_dir(),
             deploy_keep_images: default_deploy_keep_images(),
             deploy_authorized_keys: default_deploy_authorized_keys(),
+            offsite: None,
         })
     }
 
@@ -108,6 +112,12 @@ impl Config {
             fs::create_dir_all(parent)?;
         }
         fs::write(&path, toml::to_string_pretty(self)?)?;
+        // Guarda URLs de bases con contraseña y las claves del almacenamiento de respaldos.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
     }
 

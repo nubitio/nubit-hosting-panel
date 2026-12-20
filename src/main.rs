@@ -11,6 +11,7 @@ mod events;
 mod export;
 mod images;
 mod mssql;
+mod offsite;
 mod schedule;
 mod ssh;
 mod stack;
@@ -110,6 +111,8 @@ enum Command {
     AutoUpdate(AutoUpdateCommand),
     /// Imágenes de Docker que nadie usa: listarlas, borrarlas y programar la limpieza
     Image(ImageCommand),
+    /// Respaldo de carpetas fuera del servidor (rustic: Wasabi, S3, SeaweedFS o un disco)
+    Backup(BackupCommand),
     /// Agente de nubit-control: recibe y aplica comandos de hosting
     Agent(AgentCli),
     /// Importar metadata del panel desde JSON
@@ -474,6 +477,122 @@ enum AutoUpdateSubcommand {
     /// Quitar el timer
     Disable,
     /// Estado del timer y del último intento
+    Status,
+}
+
+#[derive(Args)]
+struct BackupCommand {
+    #[command(subcommand)]
+    command: BackupSubcommand,
+}
+
+#[derive(Subcommand)]
+enum BackupSubcommand {
+    /// Dónde se guarda el respaldo y qué carpetas incluye
+    Storage {
+        #[command(subcommand)]
+        command: StorageSubcommand,
+    },
+    /// Crear el repositorio (genera su contraseña) o adoptar uno existente
+    Init {
+        /// Leer de stdin la contraseña de un repositorio que ya existe
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Respaldar ahora y aplicar la retención
+    Run {
+        /// Recorrer y contar sin subir nada
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Liberar el espacio de los snapshots que la retención ya olvidó
+    Prune,
+    /// Listar los snapshots del repositorio
+    Snapshots,
+    /// Verificar el repositorio
+    Check {
+        /// Además leer y descifrar una parte de los datos, p. ej. 5% o 1/10
+        #[arg(long)]
+        read_data: Option<String>,
+    },
+    /// Restaurar un snapshot, o una ruta dentro de él, en una carpeta vacía
+    Restore {
+        /// `latest`, un id, o `<id>:/var/vmail/dominio/usuario`
+        snapshot: String,
+        /// Carpeta destino: no debe existir o debe estar vacía
+        #[arg(long)]
+        to: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Timer diario del respaldo y semanal de la poda
+    Auto {
+        #[command(subcommand)]
+        command: AutoBackupSubcommand,
+    },
+}
+
+#[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
+enum StorageSubcommand {
+    /// Configuración actual, sin secretos
+    Show,
+    /// Cambiar la configuración: solo lo que se pase
+    Set {
+        /// s3 o local
+        #[arg(long)]
+        kind: Option<String>,
+        /// p. ej. https://s3.us-central-1.wasabisys.com
+        #[arg(long)]
+        endpoint: Option<String>,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        bucket: Option<String>,
+        /// Carpeta dentro del bucket (una por servidor)
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long)]
+        access_key_id: Option<String>,
+        /// Leer la secret key de stdin (no queda en el historial ni en ps)
+        #[arg(long)]
+        secret_stdin: bool,
+        /// true: endpoint/bucket (SeaweedFS, MinIO); false: bucket.endpoint
+        #[arg(long)]
+        path_style: Option<bool>,
+        /// Carpeta del repositorio con --kind local
+        #[arg(long)]
+        local_path: Option<String>,
+        /// Carpetas a respaldar, separadas por comas
+        #[arg(long)]
+        paths: Option<String>,
+        /// Patrones a excluir, separados por comas (p. ej. xapian-indexes)
+        #[arg(long)]
+        exclude: Option<String>,
+        #[arg(long)]
+        keep_daily: Option<u32>,
+        #[arg(long)]
+        keep_weekly: Option<u32>,
+        #[arg(long)]
+        keep_monthly: Option<u32>,
+    },
+    /// Probar la conexión y el repositorio
+    Test,
+}
+
+#[derive(Subcommand)]
+enum AutoBackupSubcommand {
+    /// Instalar los timers (respaldo diario 02:30, poda los domingos 05:00)
+    Enable {
+        #[arg(long, default_value = "*-*-* 02:30:00")]
+        schedule: String,
+        #[arg(long, default_value = "Sun *-*-* 05:00:00")]
+        prune_schedule: String,
+        /// Binario a ejecutar; por defecto el actual
+        #[arg(long)]
+        binary: Option<String>,
+    },
+    Disable,
     Status,
 }
 
@@ -1907,6 +2026,7 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
             }
         },
         Command::Env(cmd) => run_env(cfg, store, cmd.command)?,
+        Command::Backup(cmd) => run_backup(cfg, cmd.command)?,
         Command::Stack(cmd) => run_stack(store, cmd.command)?,
         Command::DeploySsh { key } => deploy::serve_ssh(cfg, store, &key)?,
         Command::OpsSsh { key } => serve_ops_ssh(cfg, store, &key)?,
@@ -3105,6 +3225,16 @@ fn ops_allows(command: &Command) -> bool {
                 }
         ),
         Command::AutoUpdate(cmd) => matches!(cmd.command, AutoUpdateSubcommand::Status),
+        Command::Backup(cmd) => matches!(
+            &cmd.command,
+            BackupSubcommand::Snapshots
+                | BackupSubcommand::Storage {
+                    command: StorageSubcommand::Show
+                }
+                | BackupSubcommand::Auto {
+                    command: AutoBackupSubcommand::Status
+                }
+        ),
         _ => false,
     }
 }
@@ -3244,6 +3374,331 @@ fn find_database_grant(
                 host
             )
         })
+}
+
+fn read_stdin_line(what: &str) -> Result<String> {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    let line = line.trim().to_string();
+    if line.is_empty() {
+        bail!("{what} vacía en stdin");
+    }
+    Ok(line)
+}
+
+fn current_binary(binary: Option<String>) -> Result<String> {
+    let binary = match binary {
+        Some(binary) => binary,
+        None => std::env::current_exe()?
+            .canonicalize()?
+            .display()
+            .to_string(),
+    };
+    if binary.chars().any(char::is_whitespace) {
+        bail!("la ruta del binario no puede tener espacios: {binary}");
+    }
+    Ok(binary)
+}
+
+fn print_offsite(off: &offsite::OffsiteConfig) {
+    println!("almacenamiento: {}", off.location());
+    if off.kind == offsite::StorageKind::S3 {
+        println!("región:         {}", off.region);
+        println!(
+            "access key:     {}",
+            if off.access_key_id.is_empty() {
+                "(falta)"
+            } else {
+                off.access_key_id.as_str()
+            }
+        );
+        println!(
+            "secret key:     {}",
+            if off.secret_access_key.is_empty() {
+                "(falta)"
+            } else {
+                "guardada"
+            }
+        );
+        println!("path-style:     {}", off.path_style);
+    }
+    println!(
+        "contraseña:     {}",
+        if off.password.is_empty() {
+            "(sin inicializar)"
+        } else {
+            "guardada"
+        }
+    );
+    println!("carpetas:       {}", off.paths.join(", "));
+    println!("excluir:        {}", off.excludes.join(", "));
+    println!(
+        "retención:      {} diarios, {} semanales, {} mensuales",
+        off.keep_daily, off.keep_weekly, off.keep_monthly
+    );
+}
+
+fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
+    offsite::init_logging();
+    let configured = || {
+        cfg.offsite
+            .clone()
+            .ok_or_else(|| eyre!("no hay almacenamiento configurado: hostingctl backup storage set (o la TUI, pestaña Backups, tecla o)"))
+    };
+    match command {
+        BackupSubcommand::Storage { command } => match command {
+            StorageSubcommand::Show => print_offsite(&configured()?),
+            StorageSubcommand::Set {
+                kind,
+                endpoint,
+                region,
+                bucket,
+                prefix,
+                access_key_id,
+                secret_stdin,
+                path_style,
+                local_path,
+                paths,
+                exclude,
+                keep_daily,
+                keep_weekly,
+                keep_monthly,
+            } => {
+                let mut next = cfg.clone();
+                let off = next.offsite.get_or_insert_with(Default::default);
+                if let Some(kind) = kind {
+                    off.kind = offsite::StorageKind::parse(&kind)?;
+                }
+                if let Some(v) = endpoint {
+                    off.endpoint = v;
+                }
+                if let Some(v) = region {
+                    off.region = v;
+                }
+                if let Some(v) = bucket {
+                    off.bucket = v;
+                }
+                if let Some(v) = prefix {
+                    off.prefix = v;
+                }
+                if let Some(v) = access_key_id {
+                    off.access_key_id = v;
+                }
+                if secret_stdin {
+                    off.secret_access_key = read_stdin_line("secret key")?;
+                }
+                if let Some(v) = path_style {
+                    off.path_style = v;
+                }
+                if let Some(v) = local_path {
+                    off.local_path = v;
+                }
+                if let Some(v) = paths {
+                    off.paths = offsite::split_list(&v);
+                }
+                if let Some(v) = exclude {
+                    off.excludes = offsite::split_list(&v);
+                }
+                if let Some(v) = keep_daily {
+                    off.keep_daily = v;
+                }
+                if let Some(v) = keep_weekly {
+                    off.keep_weekly = v;
+                }
+                if let Some(v) = keep_monthly {
+                    off.keep_monthly = v;
+                }
+                let off = off.clone();
+                next.save()?;
+                println!("✓ guardado en {}", Config::default_path()?.display());
+                print_offsite(&off);
+                for problem in off.backup_problems() {
+                    println!("  pendiente: {problem}");
+                }
+            }
+            StorageSubcommand::Test => {
+                let off = configured()?;
+                println!("probando {} ...", off.location());
+                match offsite::probe(&off)? {
+                    offsite::Probe::Empty => {
+                        println!(
+                            "✓ conexión OK; todavía no hay repositorio: hostingctl backup init"
+                        )
+                    }
+                    offsite::Probe::NeedsPassword => println!(
+                        "✓ conexión OK; ya hay un repositorio y falta su contraseña: hostingctl backup init --password-stdin"
+                    ),
+                    offsite::Probe::Ready { snapshots } => {
+                        println!("✓ conexión OK; repositorio listo con {snapshots} snapshots")
+                    }
+                }
+            }
+        },
+        BackupSubcommand::Init { password_stdin } => {
+            let mut next = cfg.clone();
+            let off = next.offsite.as_mut().ok_or_else(|| {
+                eyre!("primero configura el almacenamiento: hostingctl backup storage set")
+            })?;
+            if password_stdin {
+                let password = read_stdin_line("contraseña")?;
+                offsite::verify_password(off, &password)?;
+                off.password = password;
+                next.save()?;
+                println!("✓ repositorio existente adoptado; contraseña guardada");
+            } else {
+                if !off.password.is_empty() {
+                    bail!(
+                        "este servidor ya tiene la contraseña de un repositorio; no se reemplaza"
+                    );
+                }
+                let password = Alphanumeric.sample_string(&mut rand::rng(), 40);
+                offsite::init(off, &password)?;
+                off.password = password.clone();
+                let location = off.location();
+                next.save()?;
+                println!("✓ repositorio creado en {location}");
+                println!();
+                println!("  Contraseña del repositorio: {password}");
+                println!();
+                println!("  Guárdala también FUERA del servidor (gestor de contraseñas).");
+                println!("  Sin ella no se puede restaurar nada si se pierde este servidor.");
+            }
+        }
+        BackupSubcommand::Run { dry_run } => {
+            let off = configured()?;
+            println!(
+                "respaldando {} → {}{} ...",
+                off.paths.join(", "),
+                off.location(),
+                if dry_run { " (dry-run)" } else { "" }
+            );
+            let result = offsite::run(&off, dry_run);
+            if !dry_run {
+                offsite::emit(&off, &result);
+            }
+            let r = result?;
+            println!(
+                "✓ snapshot {}: {} archivos, {} leídos, {} subidos en {} s",
+                r.snapshot,
+                r.files,
+                offsite::human_bytes(r.bytes),
+                offsite::human_bytes(r.added),
+                r.seconds
+            );
+            if r.forgotten > 0 {
+                println!(
+                    "  {} snapshots fuera de la retención olvidados (se liberan con prune)",
+                    r.forgotten
+                );
+            }
+        }
+        BackupSubcommand::Prune => {
+            let off = configured()?;
+            let stats = offsite::prune(&off)?;
+            println!("✓ poda terminada ({stats})");
+        }
+        BackupSubcommand::Snapshots => {
+            let off = configured()?;
+            let snaps = offsite::snapshots(&off)?;
+            println!(
+                "{:<10} {:<20} {:<20} {:>10}  carpetas",
+                "id", "fecha", "host", "tamaño"
+            );
+            for s in &snaps {
+                let size = s
+                    .summary
+                    .as_ref()
+                    .map(|x| offsite::human_bytes(x.total_bytes_processed))
+                    .unwrap_or_default();
+                println!(
+                    "{:<10} {:<20} {:<20} {:>10}  {}",
+                    &s.id.to_string()[..8],
+                    s.time.strftime("%Y-%m-%d %H:%M"),
+                    s.hostname,
+                    size,
+                    s.paths
+                );
+            }
+            println!("{} snapshots", snaps.len());
+        }
+        BackupSubcommand::Check { read_data } => {
+            let off = configured()?;
+            offsite::check(&off, read_data.as_deref())?;
+            println!("✓ repositorio sin errores");
+        }
+        BackupSubcommand::Restore {
+            snapshot,
+            to,
+            dry_run,
+        } => {
+            let off = configured()?;
+            offsite::restore(&off, &snapshot, &to, dry_run)?;
+            println!(
+                "✓ {snapshot} {} en {}",
+                if dry_run {
+                    "se restauraría"
+                } else {
+                    "restaurado"
+                },
+                to.display()
+            );
+        }
+        BackupSubcommand::Auto { command } => match command {
+            AutoBackupSubcommand::Enable {
+                schedule,
+                prune_schedule,
+                binary,
+            } => {
+                let off = configured()?;
+                let problems = off.backup_problems();
+                if !problems.is_empty() {
+                    bail!("respaldo incompleto: {}", problems.join(", "));
+                }
+                let binary = current_binary(binary)?;
+                schedule::install_job(
+                    &schedule::OFFSITE_BACKUP,
+                    &schedule,
+                    &format!("{binary} backup run"),
+                )?;
+                schedule::install_job(
+                    &schedule::OFFSITE_PRUNE,
+                    &prune_schedule,
+                    &format!("{binary} backup prune"),
+                )?;
+                println!(
+                    "✓ respaldo automático: {}.timer ({schedule})",
+                    schedule::OFFSITE_BACKUP.name
+                );
+                println!(
+                    "✓ poda: {}.timer ({prune_schedule})",
+                    schedule::OFFSITE_PRUNE.name
+                );
+                println!(
+                    "  logs: journalctl -u {}.service",
+                    schedule::OFFSITE_BACKUP.name
+                );
+            }
+            AutoBackupSubcommand::Disable => {
+                schedule::uninstall_job(&schedule::OFFSITE_BACKUP)?;
+                schedule::uninstall_job(&schedule::OFFSITE_PRUNE)?;
+                println!("✓ respaldo automático desactivado");
+            }
+            AutoBackupSubcommand::Status => {
+                for job in [&schedule::OFFSITE_BACKUP, &schedule::OFFSITE_PRUNE] {
+                    let s = schedule::job_status(job)?;
+                    println!(
+                        "{}: {} — último: {}{} — próximo: {}",
+                        job.name,
+                        if s.enabled { "activo" } else { "inactivo" },
+                        s.last_run.unwrap_or_else(|| "nunca".to_string()),
+                        s.last_result.map(|r| format!(" ({r})")).unwrap_or_default(),
+                        s.next_run.unwrap_or_else(|| "-".to_string())
+                    );
+                }
+            }
+        },
+    }
+    Ok(())
 }
 
 #[cfg(test)]
