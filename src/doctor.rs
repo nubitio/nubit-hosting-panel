@@ -39,15 +39,30 @@ impl Check {
 pub fn run(cfg: &Config, store: &Store) -> Result<Vec<Check>> {
     let mut checks = Vec::new();
 
-    checks.push(command_exists("docker"));
-    checks.push(path_exists("Caddyfile", &cfg.caddyfile_path));
-    checks.push(caddy_import_check(cfg));
+    let docker = command_exists("docker");
+    let host = ContainerHost {
+        docker: docker.ok,
+        caddyfile: cfg.caddyfile_path.exists(),
+        apps: store.list_apps()?.len(),
+        db_servers: store.list_db_servers()?.len(),
+        stacks: store.list_stacks()?.len(),
+    };
+    if host.is_container_host() {
+        checks.push(docker);
+        checks.push(path_exists("Caddyfile", &cfg.caddyfile_path));
+        checks.push(caddy_import_check(cfg));
 
-    if let Some(parent) = cfg.caddy_managed_path.parent() {
-        checks.push(path_exists("Caddy managed dir", parent));
+        if let Some(parent) = cfg.caddy_managed_path.parent() {
+            checks.push(path_exists("Caddy managed dir", parent));
+        }
+
+        checks.push(container_exists("caddy"));
+    } else {
+        checks.push(Check::ok(
+            "Contenedores",
+            "servidor sin Docker ni apps (p. ej. ISPConfig): se omiten Docker y Caddy",
+        ));
     }
-
-    checks.push(container_exists("caddy"));
 
     for server in store.list_db_servers()? {
         checks.push(container_exists(&server.name));
@@ -108,6 +123,24 @@ pub fn run(cfg: &Config, store: &Store) -> Result<Vec<Check>> {
     }
 
     Ok(checks)
+}
+
+/// Lo que dice si este servidor aloja contenedores. Un servidor ISPConfig con solo
+/// el agente de nubit-control o el respaldo offsite no tiene Docker ni Caddy, y
+/// revisarlos haría fallar el doctor todos los días. Si falta Docker pero hay
+/// apps, bases, stacks o Caddyfile, sí es una falla.
+struct ContainerHost {
+    docker: bool,
+    caddyfile: bool,
+    apps: usize,
+    db_servers: usize,
+    stacks: usize,
+}
+
+impl ContainerHost {
+    fn is_container_host(&self) -> bool {
+        self.docker || self.caddyfile || self.apps + self.db_servers + self.stacks > 0
+    }
 }
 
 /// Respaldo fuera del servidor: solo si hay un repositorio inicializado. Falla
@@ -515,6 +548,34 @@ fn caddy_import_check(cfg: &Config) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_and_caddy_are_only_checked_on_container_hosts() {
+        let bare = ContainerHost {
+            docker: false,
+            caddyfile: false,
+            apps: 0,
+            db_servers: 0,
+            stacks: 0,
+        };
+        assert!(!bare.is_container_host());
+        assert!(
+            ContainerHost {
+                docker: true,
+                ..bare
+            }
+            .is_container_host()
+        );
+        assert!(
+            ContainerHost {
+                caddyfile: true,
+                ..bare
+            }
+            .is_container_host()
+        );
+        assert!(ContainerHost { apps: 1, ..bare }.is_container_host());
+        assert!(ContainerHost { stacks: 2, ..bare }.is_container_host());
+    }
 
     #[test]
     fn the_report_names_every_failed_check() {
