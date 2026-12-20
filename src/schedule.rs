@@ -8,30 +8,59 @@ pub struct Job {
     pub description: &'static str,
     /// Retraso aleatorio para no pegarle a la misma hora a recursos compartidos.
     pub randomized_delay_secs: u32,
+    /// Líneas extra para la sección `[Service]`.
+    pub service_extra: &'static str,
 }
+
+/// El respaldo fuera del servidor puede tardar horas: cede CPU y disco a lo que
+/// atiende clientes (correo, webs). `idle` solo lee el disco cuando nadie más lo
+/// pide; los pesos bajan su parte del CPU y la E/S solo si hay competencia.
+const LOW_PRIORITY: &str = "Nice=19
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+";
 
 pub const BACKUP: Job = Job {
     name: "hostingctl-backup",
     description: "Automatic DB Backups",
     randomized_delay_secs: 300,
+    service_extra: "",
+};
+
+pub const OFFSITE_BACKUP: Job = Job {
+    name: "hostingctl-offsite-backup",
+    description: "Offsite backup (rustic)",
+    randomized_delay_secs: 900,
+    service_extra: LOW_PRIORITY,
+};
+
+pub const OFFSITE_PRUNE: Job = Job {
+    name: "hostingctl-offsite-prune",
+    description: "Offsite backup prune (rustic)",
+    randomized_delay_secs: 900,
+    service_extra: LOW_PRIORITY,
 };
 
 pub const UPDATE: Job = Job {
     name: "hostingctl-update",
     description: "Auto-update",
     randomized_delay_secs: 1800,
+    service_extra: "",
 };
 
 pub const DOCTOR: Job = Job {
     name: "hostingctl-doctor",
     description: "Daily doctor",
     randomized_delay_secs: 300,
+    service_extra: "",
 };
 
 pub const IMAGE_PRUNE: Job = Job {
     name: "hostingctl-image-prune",
     description: "Unused Docker image cleanup",
     randomized_delay_secs: 1800,
+    service_extra: "",
 };
 
 impl Job {
@@ -78,21 +107,7 @@ pub fn install_job(job: &Job, schedule: &str, exec_start: &str) -> Result<()> {
     let description = job.description;
     let delay = job.randomized_delay_secs;
 
-    let service = format!(
-        r#"[Unit]
-Description=Nubit Hosting Panel — {description}
-Documentation=https://github.com/nubitio/nubit-hosting-panel
-After=docker.service network-online.target
-Wants=docker.service network-online.target
-
-[Service]
-Type=oneshot
-ExecStart={exec_start}
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier={name}
-"#
-    );
+    let service = service_unit(job, exec_start);
 
     let timer = format!(
         r#"[Unit]
@@ -119,6 +134,27 @@ WantedBy=timers.target
     run_systemctl(&["enable", "--now", &format!("{name}.timer")])?;
 
     Ok(())
+}
+
+fn service_unit(job: &Job, exec_start: &str) -> String {
+    let name = job.name;
+    let description = job.description;
+    let extra = job.service_extra;
+    format!(
+        r#"[Unit]
+Description=Nubit Hosting Panel — {description}
+Documentation=https://github.com/nubitio/nubit-hosting-panel
+After=docker.service network-online.target
+Wants=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={exec_start}
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier={name}
+{extra}"#
+    )
 }
 
 pub fn uninstall_job(job: &Job) -> Result<()> {
@@ -210,4 +246,23 @@ fn validate_schedule(schedule: &str) -> Result<()> {
         "schedule inválido `{}`; usa: daily, weekly, hourly, monthly, o formato OnCalendar",
         schedule
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offsite_jobs_yield_to_the_services() {
+        let unit = service_unit(&OFFSITE_BACKUP, "/usr/local/bin/hostingctl backup run");
+        assert!(unit.contains("\nNice=19\n"), "{unit}");
+        assert!(unit.contains("\nIOSchedulingClass=idle\n"), "{unit}");
+        assert!(service_unit(&OFFSITE_PRUNE, "x").contains("CPUWeight=20"));
+        let plain = service_unit(&DOCTOR, "x");
+        assert!(!plain.contains("Nice="), "{plain}");
+        assert!(
+            plain.ends_with("SyslogIdentifier=hostingctl-doctor\n"),
+            "{plain}"
+        );
+    }
 }

@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use crate::{
     backup, caddy,
     config::Config,
-    db, docker, doctor, envfile, ssh, stack,
+    db, docker, doctor, envfile, offsite, schedule, ssh, stack,
     store::{
         App as HostingApp, Client, DatabaseGrant, DbServer, DomainAlias, SshKey, SshUser, Stack,
         Store,
@@ -214,6 +214,8 @@ struct FormField {
     required: bool,
     placeholder: &'static str,
     options: Vec<String>,
+    /// Se muestra enmascarado (claves, contraseñas).
+    secret: bool,
 }
 
 impl FormField {
@@ -224,6 +226,7 @@ impl FormField {
             required: true,
             placeholder,
             options: vec![],
+            secret: false,
         }
     }
     fn opt(label: &'static str, placeholder: &'static str) -> Self {
@@ -233,6 +236,7 @@ impl FormField {
             required: false,
             placeholder,
             options: vec![],
+            secret: false,
         }
     }
     fn prefill(mut self, v: &str) -> Self {
@@ -247,7 +251,12 @@ impl FormField {
             required: true,
             placeholder: "",
             options,
+            secret: false,
         }
+    }
+    fn secret(mut self) -> Self {
+        self.secret = true;
+        self
     }
     fn is_selector(&self) -> bool {
         !self.options.is_empty()
@@ -298,6 +307,7 @@ enum FormKind {
     AddStack,
     StackVar,
     StackSecret,
+    OffsiteStorage,
 }
 
 #[derive(Clone, Copy)]
@@ -721,6 +731,11 @@ struct TuiState {
     editor_request: Option<(Vec<String>, Reopen)>,
     stacks: Vec<Stack>,
     stacks_table: TableState,
+    /// Respaldo fuera del servidor (`[offsite]` de config.toml) y si su timer está activo.
+    offsite: Option<offsite::OffsiteConfig>,
+    offsite_timer: bool,
+    /// Resultado del último respaldo real (`offsite-status.toml`).
+    offsite_last: offsite::LastRun,
 }
 
 impl TuiState {
@@ -759,6 +774,9 @@ impl TuiState {
             editor_request: None,
             stacks: store.list_stacks()?,
             stacks_table: TableState::default(),
+            offsite: cfg.offsite.clone(),
+            offsite_timer: offsite_timer_enabled(),
+            offsite_last: offsite::LastRun::load(&cfg.data_dir),
             apps,
         };
         s.refresh_container_status();
@@ -780,7 +798,78 @@ impl TuiState {
         self.sys_info = load_sys_info();
         self.last_sys_refresh = std::time::Instant::now();
         self.refresh_container_status();
+        self.refresh_offsite();
         Ok(())
+    }
+
+    /// Relee `[offsite]` del disco: `backup init` (un proceso aparte) guarda la contraseña.
+    fn refresh_offsite(&mut self) {
+        if let Ok(cfg) = Config::load_or_create() {
+            self.offsite_last = offsite::LastRun::load(&cfg.data_dir);
+            self.offsite = cfg.offsite;
+        }
+        self.offsite_timer = offsite_timer_enabled();
+    }
+
+    fn open_offsite_storage(&mut self) {
+        let current = self.offsite.clone().unwrap_or_default();
+        let host = sysinfo::System::host_name().unwrap_or_default();
+        let prefix = if current.prefix.is_empty() {
+            host
+        } else {
+            current.prefix.clone()
+        };
+        let mut kind = FormField::select("Tipo", vec!["s3".into(), "local".into()]);
+        kind.input.value = current.kind.as_str().to_string();
+        let mut style =
+            FormField::select("Direcciones", vec![PATH_STYLE.into(), VIRTUAL_HOST.into()]);
+        style.input.value = if current.path_style {
+            PATH_STYLE
+        } else {
+            VIRTUAL_HOST
+        }
+        .to_string();
+        let secret_hint = if current.secret_access_key.is_empty() {
+            "la secret key del bucket"
+        } else {
+            "vacío: se mantiene la guardada"
+        };
+        self.modal = Modal::Form {
+            title: " Almacenamiento de respaldos (S3: Wasabi, SeaweedFS…) ",
+            fields: vec![
+                kind,
+                FormField::opt("Endpoint", "https://s3.us-central-1.wasabisys.com")
+                    .prefill(&current.endpoint),
+                FormField::opt("Región", "us-central-1").prefill(&current.region),
+                FormField::opt("Bucket", "nubit-backups").prefill(&current.bucket),
+                FormField::opt("Prefijo (carpeta en el bucket)", "nombre del servidor")
+                    .prefill(&prefix),
+                FormField::opt("Access key", "").prefill(&current.access_key_id),
+                FormField::opt("Secret key", secret_hint).secret(),
+                style,
+                FormField::opt("Carpeta (tipo local)", "/mnt/backups/hostingctl")
+                    .prefill(&current.local_path),
+                FormField::req(
+                    "Carpetas a respaldar",
+                    "/var/vmail, /var/www, /etc, /var/backups/hostingctl",
+                )
+                .prefill(&current.paths.join(", ")),
+                FormField::opt("Excluir", "xapian-indexes, *.tmp")
+                    .prefill(&current.excludes.join(", ")),
+                FormField::req("Retención diarios/semanales/mensuales", "7/4/6").prefill(&format!(
+                    "{}/{}/{}",
+                    current.keep_daily, current.keep_weekly, current.keep_monthly
+                )),
+                FormField::req("Tope de subida MB/s (0 = sin tope)", "20")
+                    .prefill(&current.upload_limit_mb.to_string()),
+                FormField::opt("Antes de respaldar (comando)", PRE_COMMAND_HINT)
+                    .prefill(&current.pre_command),
+            ],
+            focus: 0,
+            kind: FormKind::OffsiteStorage,
+            error: None,
+            payload: String::new(),
+        };
     }
 
     fn switch_tab(&mut self, tab: ActiveTab) {
@@ -1562,8 +1651,9 @@ impl TuiState {
         }
         if should_reload {
             let _ = self.reload(store, cfg);
-            // Un job de stack vuelve a Stacks; los demás (WordPress, variables) a Apps.
-            if self.tab != ActiveTab::Stacks {
+            // Un job de stack vuelve a Stacks y uno de respaldo se queda en Backups;
+            // los demás (WordPress, variables) van a Apps.
+            if !matches!(self.tab, ActiveTab::Stacks | ActiveTab::Backups) {
                 self.switch_tab(ActiveTab::Apps);
             }
         }
@@ -1932,6 +2022,45 @@ fn handle_main_key(
         KeyCode::Char('w') if state.tab == ActiveTab::Apps => state.open_wp_provision(),
         KeyCode::Char('p') if state.tab == ActiveTab::Databases => state.open_provision(),
         KeyCode::Enter if state.tab == ActiveTab::Backups => state.open_restore(),
+        KeyCode::Char('o') if state.tab == ActiveTab::Backups => state.open_offsite_storage(),
+        KeyCode::Char('i') if state.tab == ActiveTab::Backups => {
+            state.modal = spawn_cli_job(
+                vec!["backup".into(), "init".into()],
+                " Inicializando el repositorio ".into(),
+                " ✓ Repositorio creado: guarda la contraseña ",
+                " ✗ No se pudo inicializar ",
+            );
+        }
+        KeyCode::Char('b') if state.tab == ActiveTab::Backups => {
+            state.modal = spawn_cli_job(
+                vec!["backup".into(), "run".into()],
+                " Respaldando (la primera vez puede tardar horas) ".into(),
+                " ✓ Respaldo terminado ",
+                " ✗ Respaldo fallido ",
+            );
+        }
+        KeyCode::Char('s') if state.tab == ActiveTab::Backups => {
+            state.modal = spawn_cli_job(
+                vec!["backup".into(), "snapshots".into()],
+                " Snapshots ".into(),
+                " Snapshots ",
+                " ✗ No se pudieron listar ",
+            );
+        }
+        KeyCode::Char('t') if state.tab == ActiveTab::Backups => {
+            let (args, title): (Vec<String>, &str) = if state.offsite_timer {
+                (
+                    vec!["backup".into(), "auto".into(), "disable".into()],
+                    " Desactivando el respaldo automático ",
+                )
+            } else {
+                (
+                    vec!["backup".into(), "auto".into(), "enable".into()],
+                    " Activando el respaldo automático ",
+                )
+            };
+            state.modal = spawn_cli_job(args, title.into(), " ✓ Listo ", " ✗ Falló ");
+        }
         KeyCode::Char('r') => {
             state.reload(store, cfg)?;
             let ok = state.doctor_checks.iter().filter(|c| c.ok).count();
@@ -2136,6 +2265,9 @@ fn handle_job_key(state: &mut TuiState, code: KeyCode) {
     if let Modal::Job(job) = &state.modal {
         if job.done && matches!(code, KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')) {
             state.modal = Modal::None;
+            if state.tab == ActiveTab::Backups {
+                state.refresh_offsite();
+            }
         }
     }
 }
@@ -2446,6 +2578,25 @@ fn try_submit(state: &mut TuiState, store: &Store, cfg: &Config) -> Result<()> {
                 },
             }
         }
+        FormKind::OffsiteStorage => match offsite_from_form(&data, state.offsite.as_ref()) {
+            Err(e) => set_modal_error(&mut state.modal, e),
+            Ok(off) => {
+                let mut next = Config::load_or_create()?;
+                next.offsite = Some(off.clone());
+                match next.save() {
+                    Err(e) => set_modal_error(&mut state.modal, e.to_string()),
+                    Ok(()) => {
+                        state.offsite = Some(off);
+                        state.modal = spawn_cli_job(
+                            vec!["backup".into(), "storage".into(), "test".into()],
+                            " Probando el almacenamiento ".into(),
+                            " ✓ Guardado y conectado ",
+                            " ✗ Guardado, pero no conecta ",
+                        );
+                    }
+                }
+            }
+        },
         FormKind::Backup => match store.db_server(&data[0]) {
             Err(e) => set_modal_error(&mut state.modal, format!("server no encontrado: {e}")),
             Ok(server) => match backup::backup(cfg, &server, &data[1], &cfg.backups_root()) {
@@ -3144,6 +3295,84 @@ fn saved_message(changes: &envfile::Diff) -> String {
     }
 }
 
+/// Volcado de MariaDB/MySQL (bases de ISPConfig incluidas) a una carpeta que
+/// entra en el respaldo.
+const PRE_COMMAND_HINT: &str = "mkdir -p /var/backups/hostingctl && mysqldump --defaults-file=/etc/mysql/debian.cnf --single-transaction --routines --events --all-databases > /var/backups/hostingctl/mysql.sql";
+
+const PATH_STYLE: &str = "endpoint/bucket (SeaweedFS, MinIO, Wasabi)";
+const VIRTUAL_HOST: &str = "bucket.endpoint";
+
+fn offsite_timer_enabled() -> bool {
+    schedule::job_status(&schedule::OFFSITE_BACKUP)
+        .map(|s| s.enabled)
+        .unwrap_or(false)
+}
+
+/// `7/4/6` → (diarios, semanales, mensuales).
+fn parse_retention(value: &str) -> Option<(u32, u32, u32)> {
+    let parts: Vec<u32> = value
+        .split('/')
+        .map(|p| p.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    match parts.as_slice() {
+        [d, w, m] => Some((*d, *w, *m)),
+        _ => None,
+    }
+}
+
+/// El formulario de almacenamiento → configuración; la secret vacía y la
+/// contraseña del repositorio se conservan de la actual.
+fn offsite_from_form(
+    data: &[String],
+    current: Option<&offsite::OffsiteConfig>,
+) -> std::result::Result<offsite::OffsiteConfig, String> {
+    let current = current.cloned().unwrap_or_default();
+    let kind = offsite::StorageKind::parse(&data[0]).map_err(|e| e.to_string())?;
+    let (keep_daily, keep_weekly, keep_monthly) = parse_retention(&data[11])
+        .ok_or_else(|| "retención: tres números, p. ej. 7/4/6".to_string())?;
+    let upload_limit_mb = data[12]
+        .trim()
+        .parse()
+        .map_err(|_| "tope de subida: un número de MB/s, 0 = sin tope".to_string())?;
+    let off = offsite::OffsiteConfig {
+        kind,
+        endpoint: data[1].clone(),
+        region: if data[2].is_empty() {
+            current.region.clone()
+        } else {
+            data[2].clone()
+        },
+        bucket: data[3].clone(),
+        prefix: data[4].clone(),
+        access_key_id: data[5].clone(),
+        secret_access_key: if data[6].is_empty() {
+            current.secret_access_key.clone()
+        } else {
+            data[6].clone()
+        },
+        path_style: data[7] == PATH_STYLE,
+        local_path: data[8].clone(),
+        password: current.password.clone(),
+        paths: offsite::split_list(&data[9]),
+        excludes: offsite::split_list(&data[10]),
+        keep_daily,
+        keep_weekly,
+        keep_monthly,
+        upload_limit_mb,
+        pre_command: data[13].trim().to_string(),
+    };
+    // backup_problems ya incluye los del almacenamiento; sin inicializar es normal aquí.
+    let problems: Vec<String> = off
+        .backup_problems()
+        .into_iter()
+        .filter(|p| !p.contains("inicializado"))
+        .collect();
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    Ok(off)
+}
+
 fn rand_secret() -> String {
     use rand::distr::{Alphanumeric, SampleString};
     Alphanumeric.sample_string(&mut rand::rng(), 48)
@@ -3832,7 +4061,7 @@ fn draw_statusbar(frame: &mut Frame, state: &TuiState, area: Rect) {
                 }
             },
             ActiveTab::Backups => {
-                "  1-7: tab   ↑↓: nav   a: nuevo backup   Enter: restaurar   r: refresh   q: quit"
+                "  a: backup de DB   Enter: restaurar   o: almacenamiento   i: inicializar   b: respaldar   s: snapshots   t: auto on/off   q: quit"
             }
             ActiveTab::Dashboard => "  1-7: tab   r: refresh   q: quit",
             ActiveTab::Stacks => {
@@ -4429,6 +4658,12 @@ fn draw_databases(frame: &mut Frame, state: &mut TuiState, area: Rect) {
 }
 
 fn draw_backups(frame: &mut Frame, state: &mut TuiState, area: Rect) {
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(6), Constraint::Min(0)])
+        .split(area);
+    draw_offsite_summary(frame, state, parts[0]);
+    let area = parts[1];
     let header = Row::new(vec!["Server", "Database", "File", "Size"])
         .style(
             Style::default()
@@ -4468,6 +4703,88 @@ fn draw_backups(frame: &mut Frame, state: &mut TuiState, area: Rect) {
             .add_modifier(Modifier::BOLD),
     );
     frame.render_stateful_widget(table, area, &mut state.backups_table);
+}
+
+fn draw_offsite_summary(frame: &mut Frame, state: &TuiState, area: Rect) {
+    let dim = Style::default().fg(Color::DarkGray);
+    let lines: Vec<Line> = match &state.offsite {
+        None => vec![
+            Line::from("Sin configurar: los archivos de este servidor no tienen copia afuera."),
+            Line::from(Span::styled(
+                "o: configurar el almacenamiento (Wasabi, SeaweedFS u otro S3, o un disco)",
+                dim,
+            )),
+        ],
+        Some(off) => {
+            let (estado, color) = if !off.storage_problems().is_empty() {
+                ("almacenamiento incompleto — o: completar", Color::Red)
+            } else if off.password.is_empty() {
+                ("sin inicializar — i: crear el repositorio", Color::Yellow)
+            } else if !state.offsite_timer {
+                (
+                    "listo, sin respaldo automático — t: activarlo",
+                    Color::Yellow,
+                )
+            } else {
+                (
+                    "respaldo automático activo (diario 02:30, poda los domingos)",
+                    Color::Green,
+                )
+            };
+            vec![
+                Line::from(vec![
+                    Span::raw(off.location()),
+                    Span::raw("   "),
+                    Span::styled(estado, Style::default().fg(color)),
+                ]),
+                Line::from(vec![
+                    Span::styled("carpetas: ", dim),
+                    Span::raw(if off.paths.is_empty() {
+                        "-".to_string()
+                    } else {
+                        off.paths.join(", ")
+                    }),
+                    Span::styled("   excluir: ", dim),
+                    Span::raw(if off.excludes.is_empty() {
+                        "-".to_string()
+                    } else {
+                        off.excludes.join(", ")
+                    }),
+                ]),
+                Line::from(vec![
+                    Span::styled("retención: ", dim),
+                    Span::raw(format!(
+                        "{} diarios, {} semanales, {} mensuales",
+                        off.keep_daily, off.keep_weekly, off.keep_monthly
+                    )),
+                    Span::styled("   b: respaldar ahora   s: snapshots", dim),
+                ]),
+                last_run_line(&state.offsite_last, !off.password.is_empty()),
+            ]
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Respaldo fuera del servidor (rustic) "),
+        ),
+        area,
+    );
+}
+
+/// El último respaldo: verde si es reciente, rojo si pasó una noche sin uno.
+fn last_run_line(last: &offsite::LastRun, initialized: bool) -> Line<'static> {
+    let health = last.health(chrono::Utc::now());
+    let color = match health {
+        offsite::Health::Fresh { .. } => Color::Green,
+        offsite::Health::Stale { .. } => Color::Red,
+        offsite::Health::NoRunsYet => Color::DarkGray,
+    };
+    if !initialized && health == offsite::Health::NoRunsYet {
+        return Line::from("");
+    }
+    Line::from(Span::styled(health.describe(), Style::default().fg(color)))
 }
 
 fn draw_ssh(frame: &mut Frame, state: &mut TuiState, area: Rect) {
@@ -4617,8 +4934,14 @@ fn draw_modal(frame: &mut Frame, modal: &mut Modal, area: Rect) {
             error,
             ..
         } => {
-            let height = (fields.len() * 4 + 4 + usize::from(error.is_some())) as u16;
-            let popup = centered_rect(62, height, area);
+            let full = (fields.len() * 4 + 4 + usize::from(error.is_some())) as u16;
+            // Si no cabe, una línea por campo (draw_form lo detecta por la altura).
+            let height = if full > area.height {
+                (fields.len() + 5 + usize::from(error.is_some())) as u16
+            } else {
+                full
+            };
+            let popup = centered_rect(if full > area.height { 80 } else { 62 }, height, area);
             frame.render_widget(Clear, popup);
             draw_form(frame, title, fields, *focus, error.as_deref(), popup);
         }
@@ -5337,6 +5660,11 @@ fn draw_form(
         "  Tab: sig. campo   Shift+Tab: ant.   Enter: confirmar   Esc: cancelar"
     };
 
+    if usize::from(inner.height) < fields.len() * 4 + 1 {
+        draw_form_compact(frame, fields, focus, error, hint, inner);
+        return;
+    }
+
     let mut constraints: Vec<Constraint> = Vec::new();
     for _ in fields {
         constraints.push(Constraint::Length(1));
@@ -5397,8 +5725,13 @@ fn draw_form(
                 Style::default().fg(Color::DarkGray),
             )
         } else {
+            let shown = if field.secret {
+                "•".repeat(field.input.value.chars().count())
+            } else {
+                field.input.value.clone()
+            };
             (
-                format!(" {}{}", field.input.value, if focused { "_" } else { "" }),
+                format!(" {}{}", shown, if focused { "_" } else { "" }),
                 Style::default().fg(Color::White),
                 if focused {
                     Style::default().fg(Color::Cyan)
@@ -5502,6 +5835,77 @@ fn draw_result(frame: &mut Frame, title: &str, lines: &[String], area: Rect) {
     );
 }
 
+/// Formulario de una línea por campo, para los que no caben en la pantalla.
+fn draw_form_compact(
+    frame: &mut Frame,
+    fields: &[FormField],
+    focus: usize,
+    error: Option<&str>,
+    hint: &str,
+    area: Rect,
+) {
+    let width = fields
+        .iter()
+        .map(|f| f.label.chars().count() + 2)
+        .max()
+        .unwrap_or(0);
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, field) in fields.iter().enumerate() {
+        let focused = i == focus;
+        let label = format!(
+            "{:<width$}",
+            format!("{}{}", field.label, if field.required { " *" } else { "" })
+        );
+        let label_style = if focused {
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let value = if field.is_selector() {
+            if focused {
+                format!("◀ {} ▶", field.input.value)
+            } else {
+                field.input.value.clone()
+            }
+        } else if field.input.value.is_empty() && !focused {
+            field.placeholder.to_string()
+        } else if field.secret {
+            format!(
+                "{}{}",
+                "•".repeat(field.input.value.chars().count()),
+                if focused { "_" } else { "" }
+            )
+        } else {
+            format!("{}{}", field.input.value, if focused { "_" } else { "" })
+        };
+        let value_style = if field.input.value.is_empty() && !focused && !field.is_selector() {
+            Style::default().fg(Color::DarkGray)
+        } else if focused {
+            Style::default().fg(Color::Yellow)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {label} "), label_style),
+            Span::styled(value, value_style),
+        ]));
+    }
+    lines.push(Line::from(""));
+    if let Some(err) = error {
+        lines.push(Line::from(Span::styled(
+            format!(" ✗ {err}"),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        hint.to_string(),
+        Style::default().fg(Color::DarkGray),
+    )));
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
     let w = (area.width * percent_x / 100).min(area.width);
     let x = area.x + area.width.saturating_sub(w) / 2;
@@ -5518,6 +5922,89 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn storage_form(secret: &str) -> Vec<String> {
+        [
+            "s3",
+            "https://s3.us-central-1.wasabisys.com",
+            "us-central-1",
+            "nubit-backups",
+            "innves",
+            "AK",
+            secret,
+            PATH_STYLE,
+            "",
+            "/var/vmail, /etc",
+            "xapian-indexes",
+            "7/4/6",
+            "0",
+            "",
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect()
+    }
+
+    #[test]
+    fn retention_needs_three_numbers() {
+        assert_eq!(parse_retention("7/4/6"), Some((7, 4, 6)));
+        assert_eq!(parse_retention(" 14 / 0 / 12 "), Some((14, 0, 12)));
+        assert_eq!(parse_retention("7/4"), None);
+        assert_eq!(parse_retention("7/x/6"), None);
+    }
+
+    #[test]
+    fn storage_form_keeps_saved_secret_and_password() {
+        let current = offsite::OffsiteConfig {
+            secret_access_key: "saved-secret".into(),
+            password: "repo-pass".into(),
+            ..offsite::OffsiteConfig::default()
+        };
+        let off = offsite_from_form(&storage_form(""), Some(&current)).unwrap();
+        assert_eq!(off.secret_access_key, "saved-secret");
+        assert_eq!(off.password, "repo-pass");
+        assert_eq!(
+            off.paths,
+            vec!["/var/vmail".to_string(), "/etc".to_string()]
+        );
+        assert!(off.path_style);
+        let off = offsite_from_form(&storage_form("new-secret"), Some(&current)).unwrap();
+        assert_eq!(off.secret_access_key, "new-secret");
+    }
+
+    #[test]
+    fn storage_form_explains_what_is_missing() {
+        let err = offsite_from_form(&storage_form(""), None).unwrap_err();
+        assert!(err.contains("secret key"), "{err}");
+        assert!(!err.contains("inicializado"), "{err}");
+        let mut data = storage_form("s");
+        data[11] = "7-4-6".into();
+        assert!(
+            offsite_from_form(&data, None)
+                .unwrap_err()
+                .contains("retención")
+        );
+        data[11] = "7/4/6".into();
+        data[12] = "rápido".into();
+        assert!(
+            offsite_from_form(&data, None)
+                .unwrap_err()
+                .contains("tope de subida")
+        );
+    }
+
+    #[test]
+    fn storage_form_reads_upload_limit_and_pre_command() {
+        let mut data = storage_form("s");
+        data[12] = " 20 ".into();
+        data[13] = "  mysqldump --all-databases > /var/backups/hostingctl/mysql.sql ".into();
+        let off = offsite_from_form(&data, None).unwrap();
+        assert_eq!(off.upload_limit_mb, 20);
+        assert_eq!(
+            off.pre_command,
+            "mysqldump --all-databases > /var/backups/hostingctl/mysql.sql"
+        );
+    }
 
     fn env_modal(path: PathBuf) -> EnvModal {
         let app = HostingApp {

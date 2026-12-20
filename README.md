@@ -26,6 +26,7 @@
 - Stacks de compose (`stack`): .env, placeholders del yml (faltantes, sin uso, quién usa qué), secretos de archivo y `apply` de solo lo pendiente.
 - Deploys blue/green sin downtime desde CI (`deploy`), con historial, rollback y claves SSH limitadas por app.
 - Agente de nubit-control (`agent`): recibe y aplica comandos de hosting con el contrato de nubit-agent.
+- Respaldo de carpetas fuera del servidor (`backup` y la TUI, pestaña Backups) con rustic: cifrado, deduplicado y comprimido, en Wasabi u otro S3 (SeaweedFS, MinIO) o en un disco.
 - Auto-update con timer de systemd (`auto-update enable`), que no interrumpe deploys y vuelve a la versión anterior si la nueva no arranca.
 - CI con `cargo fmt --check`, `cargo clippy` y `cargo test`.
 - GitHub Actions release Linux-only con artefactos `.tar.gz`, checksums e `install.sh`.
@@ -552,6 +553,78 @@ Cada archivo de la release se publica con su firma Ed25519 (`<archivo>.tar.gz.si
   generar otra, publicar un binario que la acepte e instalarlo a mano en cada servidor.
 - **Rotar la clave:** agrega la nueva clave pública a `RELEASE_KEYS_PEM` (`src/update.rs`) junto a la actual, publica
   una release, espera a que los servidores la tomen y solo entonces cambia el secreto.
+
+## Respaldo fuera del servidor
+
+`backup` guarda carpetas del servidor (p. ej. `/var/vmail` de un servidor de correo) en un repositorio de
+[rustic](https://rustic.cli.rs) (formato restic): cifrado con una contraseña propia, deduplicado (cada día solo sube lo
+nuevo) y comprimido. El almacenamiento es un bucket S3 (Wasabi, SeaweedFS, MinIO, AWS) o una carpeta local.
+
+La forma fácil es la TUI, pestaña **Backups**: `o` configura el almacenamiento (la secret key se escribe oculta y, vacía,
+se mantiene la guardada), al guardar prueba la conexión; `i` crea el repositorio, `b` respalda ahora, `s` lista los
+snapshots y `t` activa o desactiva el respaldo automático. Lo mismo por CLI:
+
+```sh
+printf '%s\n' "$SECRET" | hostingctl backup storage set \
+  --endpoint https://s3.us-central-1.wasabisys.com --region us-central-1 \
+  --bucket nubit-backups --prefix "$(hostname)" --access-key-id AKIA... --secret-stdin \
+  --paths /var/vmail,/var/www,/etc,/var/backups/hostingctl --exclude xapian-indexes \
+  --upload-limit 20 \
+  --pre-command 'mkdir -p /var/backups/hostingctl && mysqldump --defaults-file=/etc/mysql/debian.cnf --single-transaction --routines --events --all-databases > /var/backups/hostingctl/mysql.sql'
+hostingctl backup storage test     # conexión y estado del repositorio
+hostingctl backup init             # crea el repositorio y muestra su contraseña UNA vez
+hostingctl backup run              # respaldar ahora (--dry-run: solo contar)
+hostingctl backup snapshots
+hostingctl backup restore latest:/var/vmail/dominio.pe/ana --to /root/restore-ana
+hostingctl backup check --read-data 5%   # verifica y descifra el 5 % de los datos
+hostingctl backup auto enable      # diario 02:30 y poda los domingos 05:00 (+ hasta 15 min)
+hostingctl backup auto status
+```
+
+- **La contraseña del repositorio** se guarda en `config.toml` (permisos 600) y se muestra una sola vez al crearlo:
+  guárdala también fuera del servidor. Sin ella no se puede restaurar nada si se pierde el servidor. Para usar el
+  repositorio desde un servidor nuevo: `printf '%s\n' "$PASS" | hostingctl backup init --password-stdin`.
+- **Retención**: 7 diarios, 4 semanales y 6 mensuales por defecto (`--keep-daily/--keep-weekly/--keep-monthly`). Cada
+  respaldo olvida los snapshots que ya no entran; la poda semanal (`backup prune`) libera su espacio. Solo se tocan los
+  snapshots de este servidor con la etiqueta `hostingctl`.
+- **Restaurar** nunca escribe sobre los datos en uso: la carpeta destino debe no existir o estar vacía; desde ahí se
+  copia lo que haga falta (con los permisos del dueño, p. ej. `vmail:vmail`).
+- **Excluir**: un nombre sin `/` excluye esa carpeta o archivo en cualquier nivel (`xapian-indexes`); con `/` es una
+  ruta (`/var/vmail/corrupted`). Los índices de búsqueda se reconstruyen solos: no vale la pena subirlos.
+- **Un respaldo a la vez**: el respaldo, la poda y la verificación toman un lock (`/run/lock/hostingctl-offsite.lock`).
+  El primer respaldo de un servidor grande tarda horas; conviene lanzarlo con el timer
+  (`systemctl start hostingctl-offsite-backup`) y no desde la TUI. Logs: `journalctl -u hostingctl-offsite-backup`.
+- **Directo al almacenamiento**: los datos se trocean, comprimen y cifran en memoria y se suben por paquetes; no se
+  arma una copia en el disco. En el disco solo queda la caché de rustic (`/root/.cache/rustic`): el listado de
+  carpetas y el índice, unos cientos de MB para un millón de archivos.
+- **Sin molestar al servicio**: los timers corren con `Nice=19`, `IOSchedulingClass=idle` y pesos de CPU y E/S bajos;
+  el correo y las webs tienen prioridad cuando hay competencia. `--upload-limit 20` limita la subida a 20 MB/s de
+  media (0 = sin tope; solo S3). Los repositorios nuevos limitan sus paquetes a 256 MiB para que el tope funcione.
+- **Bases de datos**: copiar los archivos de MariaDB en uso no sirve. `--pre-command` corre un comando antes de cada
+  respaldo (con `umask 077`); si falla, no se respalda. El ejemplo de arriba vuelca todas las bases (en ISPConfig,
+  `dbispconfig` tiene las cuentas, contraseñas y alias de correo) a `/var/backups/hostingctl`, que entra en el
+  respaldo. Usa `--defaults-file` y no pongas contraseñas en el comando: `backup storage show` lo muestra.
+- Cada respaldo deja un evento `backup.offsite` en el journal (`HOSTINGCTL_RESULT=ok|error`) para alertar en SigNoz.
+- **Si deja de respaldar**: el último resultado queda en `offsite-status.toml` (en la carpeta de datos). La TUI y
+  `backup auto status` lo muestran en rojo cuando pasan más de 36 h sin un respaldo correcto, y el `doctor` diario
+  falla (y avisa a SigNoz) en ese caso o si el respaldo automático está apagado.
+
+**Wasabi**: crea un bucket por región y una clave de acceso con una política limitada a ese bucket
+(`s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`); un prefijo por servidor (`--prefix`).
+El endpoint es `https://s3.<región>.wasabisys.com`. Wasabi cobra 90 días mínimos por objeto: la poda no ahorra antes.
+
+**Prueba local con SeaweedFS** (credenciales de juguete, solo en tu máquina):
+
+```sh
+export S3_KEY=dev S3_SECRET="$(openssl rand -hex 16)"
+printf '{"identities":[{"name":"dev","credentials":[{"accessKey":"%s","secretKey":"%s"}],"actions":["Admin","Read","Write","List","Tagging"]}]}' \
+  "$S3_KEY" "$S3_SECRET" > /tmp/s3.json
+docker run -d --name seaweed -p 8333:8333 -v /tmp/s3.json:/etc/s3.json:ro chrislusf/seaweedfs server -s3 -s3.config=/etc/s3.json
+curl -X PUT --aws-sigv4 aws:amz:us-east-1:s3 --user "$S3_KEY:$S3_SECRET" http://127.0.0.1:8333/hostingctl-dev  # crea el bucket
+printf '%s\n' "$S3_SECRET" | hostingctl backup storage set --endpoint http://127.0.0.1:8333 --bucket hostingctl-dev \
+  --prefix dev --access-key-id "$S3_KEY" --secret-stdin --path-style true --paths "$PWD/src"
+hostingctl backup storage test && hostingctl backup init && hostingctl backup run
+```
 
 ## Limpieza de imágenes
 
