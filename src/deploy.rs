@@ -381,11 +381,13 @@ fn run_task(
     image_ref: &str,
 ) -> Result<()> {
     let name = role_container(app, &role.name);
+    let secret_env = secret_env(&role_env_files(cfg, app, role))?;
     remove_container(&name)?;
     ensure_networks(cfg, target)?;
     let args = role_args(cfg, app, target, role, &name, image_ref);
     let mut child = Command::new("docker")
         .args(&args)
+        .envs(secret_env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .spawn()
         .wrap_err("no se pudo ejecutar docker")?;
@@ -418,6 +420,8 @@ fn replace_worker(
     image_ref: &str,
 ) -> Result<()> {
     let name = role_container(app, &role.name);
+    // Antes de detener nada: si OpenBao rechaza, el worker anterior sigue.
+    let secret_env = secret_env(&role_env_files(cfg, app, role))?;
     let grace = role.timeout_secs.to_string();
     if container_label(&name, OWNER_LABEL).is_some() {
         let _ = docker_quiet(&["stop", "-t", &grace, &name]);
@@ -434,8 +438,7 @@ fn replace_worker(
     }
     ensure_networks(cfg, target)?;
     let args = role_args(cfg, app, target, role, &name, image_ref);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    docker_quiet(&args).wrap_err("docker run falló")?;
+    docker_run(&args, &secret_env).wrap_err("docker run falló")?;
     let since = Instant::now();
     while since.elapsed() < STABLE_WITHOUT_HEALTHCHECK {
         let status = docker_output(&["inspect", "--format", "{{.State.Status}}", &name])?;
@@ -494,11 +497,11 @@ fn start_and_check(
     name: &str,
     image_ref: &str,
 ) -> Result<()> {
+    let secret_env = secret_env(&[app_env_file(cfg, app)])?;
     remove_container(name)?;
     ensure_networks(cfg, target)?;
     let args = run_args(cfg, app, target, name, image_ref);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    docker_quiet(&args).wrap_err("docker run falló")?;
+    docker_run(&args, &secret_env).wrap_err("docker run falló")?;
     println!("→ esperando health check");
     wait_healthy(cfg, target, name)
 }
@@ -673,6 +676,12 @@ fn base_args(
     for env in env_files.iter().filter(|p| p.exists()) {
         args.push("--env-file".into());
         args.push(env.display().to_string());
+    }
+    // Las que están en OpenBao: `-e CLAVE` toma el valor del entorno de `docker`
+    // (ver `docker_run`) y pisa la referencia del archivo.
+    for key in crate::envfile::ref_keys(env_files) {
+        args.push("-e".into());
+        args.push(key);
     }
     for volume in volumes {
         args.push("-v".into());
@@ -1223,6 +1232,27 @@ pub fn validate_image_ref(image: &str, image_ref: &str) -> Result<()> {
 // Docker helpers
 // ---------------------------------------------------------------------------
 
+/// Los secretos de OpenBao de estos archivos, para el entorno de `docker run`.
+fn secret_env(files: &[PathBuf]) -> Result<Vec<(String, String)>> {
+    crate::secrets::resolve_env(&crate::envfile::merged_vars(files)?)
+        .wrap_err("no se pudieron leer los secretos de OpenBao; no se cambió nada")
+}
+
+/// `docker run` con los secretos solo en su entorno (`-e CLAVE` los toma de ahí).
+fn docker_run(args: &[String], secret_env: &[(String, String)]) -> Result<()> {
+    let output = Command::new("docker")
+        .args(args)
+        .envs(secret_env.iter().map(|(k, v)| (k, v)))
+        .output()?;
+    if !output.status.success() {
+        bail!(
+            "docker run: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 fn docker_quiet(args: &[&str]) -> Result<()> {
     let output = Command::new("docker").args(args).output()?;
     if !output.status.success() {
@@ -1729,6 +1759,44 @@ mod tests {
             vec!["hosting", "name=web_default,alias=php,alias=app"]
         );
         assert_eq!(args.last().unwrap(), "img:1");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn openbao_references_go_as_bare_e_flags_and_a_role_literal_wins() {
+        let dir = std::env::temp_dir().join(format!("hostingctl-env-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("nubit")).unwrap();
+        fs::write(
+            dir.join("nubit/web.env"),
+            "A=1\nAPP_SECRET=openbao:servers/h/apps/nubit/web#APP_SECRET\nDB=openbao:servers/h/apps/nubit/web#DB\n",
+        )
+        .unwrap();
+        fs::write(dir.join("nubit/web.worker.env"), "DB=literal\n").unwrap();
+        let cfg = config(&dir);
+        let args = run_args(&cfg, &app("x:80"), &target(&[]), "nubit_web_blue", "img:1");
+        assert_eq!(flag_values(&args, "-e"), vec!["APP_SECRET", "DB"]);
+        // Los -e van después de los --env-file: Docker les da prioridad igual,
+        // pero así se lee en el orden en que se aplican.
+        let last_env_file = args.iter().rposition(|a| a == "--env-file").unwrap();
+        assert!(args.iter().position(|a| a == "-e").unwrap() > last_env_file);
+        // Ningún valor resuelto en los argumentos (visibles en `ps`).
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains('=') && a.starts_with("APP_SECRET"))
+        );
+
+        let mut worker = role("worker", RoleKind::Worker);
+        worker.app_env = true;
+        let args = role_args(
+            &cfg,
+            &app("x:80"),
+            &target(&[]),
+            &worker,
+            "nubit_web_worker",
+            "img:1",
+        );
+        assert_eq!(flag_values(&args, "-e"), vec!["APP_SECRET"]);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -306,6 +306,14 @@ fn pending(image_env: &[String], files: &[EnvFile], container_env: &[String]) ->
         }
         ignored.extend(file.inherited());
     }
+    // El contenedor tiene el secreto, el archivo la referencia: no se comparan.
+    // Un cambio en OpenBao se aplica con `env apply`.
+    ignored.extend(
+        expected
+            .iter()
+            .filter(|(_, v)| crate::secrets::is_ref(v))
+            .map(|(k, _)| k.clone()),
+    );
     let mut actual = env_map(container_env);
     for key in &ignored {
         expected.remove(key);
@@ -354,6 +362,9 @@ pub fn is_secret(key: &str, value: &str) -> bool {
 pub fn masked(key: &str, value: &str) -> String {
     if value.is_empty() {
         return String::new();
+    }
+    if crate::secrets::is_ref(value) {
+        return "(en OpenBao)".to_string();
     }
     if let Some((start, end)) = url_password_span(value) {
         return format!("{}••••{}", &value[..start], &value[end..]);
@@ -478,6 +489,49 @@ pub fn load(path: &Path) -> Result<EnvFile> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(EnvFile::default()),
         Err(err) => Err(err).wrap_err_with(|| format!("no se pudo leer {}", path.display())),
     }
+}
+
+/// Lo que Docker recibe de varios archivos en orden: si una variable se repite,
+/// vale la del último. Los que no existen se saltan.
+pub fn merged_vars(files: &[PathBuf]) -> Result<Vec<(String, String)>> {
+    let mut order: Vec<String> = Vec::new();
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    for path in files.iter().filter(|p| p.exists()) {
+        for (key, value) in load(path)?.vars() {
+            if !values.contains_key(&key) {
+                order.push(key.clone());
+            }
+            values.insert(key, value);
+        }
+    }
+    Ok(order
+        .into_iter()
+        .map(|k| {
+            let v = values.remove(&k).unwrap_or_default();
+            (k, v)
+        })
+        .collect())
+}
+
+/// Variables que terminan siendo una referencia a OpenBao: `deploy` las pasa con
+/// `-e CLAVE` y el secreto en el entorno de `docker`, nunca en un archivo.
+pub fn ref_keys(files: &[PathBuf]) -> Vec<String> {
+    merged_vars(files)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, v)| crate::secrets::is_ref(v))
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// Borra las versiones anteriores de un archivo (p. ej. después de pasar sus
+/// secretos a OpenBao, para que no queden copias). Devuelve cuántas borró.
+pub fn purge_history(path: &Path) -> Result<usize> {
+    let versions = history(path)?;
+    for (_, file) in &versions {
+        fs::remove_file(file).wrap_err_with(|| format!("no se pudo borrar {}", file.display()))?;
+    }
+    Ok(versions.len())
 }
 
 /// Guarda con permisos 0600 y reemplazo atómico; la versión anterior queda en
@@ -1084,6 +1138,47 @@ mod tests {
         assert_eq!(d.changed, vec!["SECRET"]);
         // FROM_HOST ya no está en el archivo: el contenedor la tiene de más.
         assert_eq!(d.removed, vec!["FROM_HOST"]);
+    }
+
+    #[test]
+    fn references_are_not_compared_with_the_container() {
+        let file =
+            EnvFile::parse("APP_SECRET=openbao:servers/h/apps/n/w#APP_SECRET\nA=1\n").unwrap();
+        let container = vec!["APP_SECRET=the-real-one".to_string(), "A=1".to_string()];
+        assert!(pending(&[], &[file], &container).is_empty());
+        assert_eq!(
+            masked("APP_SECRET", "openbao:servers/h/apps/n/w#APP_SECRET"),
+            "(en OpenBao)"
+        );
+    }
+
+    #[test]
+    fn merged_vars_follow_docker_order_and_purge_clears_history() {
+        let dir = std::env::temp_dir().join(format!("hostingctl-envfile-{}", uuid::Uuid::new_v4()));
+        let app = dir.join("nubit/web.env");
+        let role = dir.join("nubit/web.worker.env");
+        save(&app, &EnvFile::parse("A=1\nK=openbao:p/q#K\n").unwrap()).unwrap();
+        save(
+            &role,
+            &EnvFile::parse("K=plain\nB=openbao:p/q#B\n").unwrap(),
+        )
+        .unwrap();
+        let files = vec![app.clone(), role.clone(), dir.join("nubit/missing.env")];
+        assert_eq!(
+            merged_vars(&files).unwrap(),
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("K".to_string(), "plain".to_string()),
+                ("B".to_string(), "openbao:p/q#B".to_string()),
+            ]
+        );
+        assert_eq!(ref_keys(&files), vec!["B"]);
+
+        save(&app, &EnvFile::parse("A=2\n").unwrap()).unwrap();
+        assert_eq!(history(&app).unwrap().len(), 1);
+        assert_eq!(purge_history(&app).unwrap(), 1);
+        assert!(history(&app).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -537,6 +537,51 @@ impl<S: Source> Resolver<S> {
     }
 }
 
+// ── Variables de entorno ───────────────────────────────────────────────────
+
+/// Resolver del proceso para las variables de las apps y los stacks: se instala
+/// una vez al arrancar, así cada `docker run` o `docker compose` lo comparte (y
+/// cada ruta se lee una sola vez por comando).
+static ENV_RESOLVER: std::sync::Mutex<Option<Resolver<Client>>> = std::sync::Mutex::new(None);
+
+pub fn install(cfg: &crate::config::Config) {
+    if let (Ok(resolver), Ok(mut slot)) = (Resolver::for_config(cfg), ENV_RESOLVER.lock()) {
+        *slot = Some(resolver);
+    }
+}
+
+/// Las variables cuyo valor es una referencia, con el secreto en su lugar; las
+/// demás no se devuelven. Los avisos (copia local usada) salen por stderr.
+pub fn resolve_env(vars: &[(String, String)]) -> Result<Vec<(String, String)>> {
+    if !vars.iter().any(|(_, v)| is_ref(v)) {
+        return Ok(Vec::new());
+    }
+    let mut slot = ENV_RESOLVER
+        .lock()
+        .map_err(|_| eyre!("el resolver de OpenBao quedó inutilizable"))?;
+    let resolver = slot
+        .as_mut()
+        .ok_or_else(|| eyre!("hay variables en OpenBao pero hostingctl no cargó la conexión"))?;
+    resolve_env_with(resolver, vars)
+}
+
+pub fn resolve_env_with<S: Source>(
+    resolver: &mut Resolver<S>,
+    vars: &[(String, String)],
+) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (key, value) in vars.iter().filter(|(_, v)| is_ref(v)) {
+        let secret = resolver
+            .resolve(value)
+            .wrap_err_with(|| format!("variable {key}"))?;
+        out.push((key.clone(), secret));
+    }
+    for warning in resolver.warnings.drain(..) {
+        eprintln!("aviso: {warning}");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,6 +620,26 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn env_resolution_returns_only_references() {
+        let dir = tempdir("env");
+        let mut r = resolver(&dir, Ok(secret(&[("APP_SECRET", "s3cr3t")])));
+        let vars = vec![
+            ("A".to_string(), "1".to_string()),
+            (
+                "APP_SECRET".to_string(),
+                "openbao:servers/h/apps/n/w#APP_SECRET".to_string(),
+            ),
+        ];
+        assert_eq!(
+            resolve_env_with(&mut r, &vars).unwrap(),
+            vec![("APP_SECRET".to_string(), "s3cr3t".to_string())]
+        );
+        let mut denied = resolver(&dir, Err(FetchError::Rejected("403".into())));
+        assert!(resolve_env_with(&mut denied, &vars).is_err());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
