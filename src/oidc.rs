@@ -1,11 +1,12 @@
 //! Deploys desde GitHub Actions sin llaves guardadas en GitHub.
 //!
 //! Cada job de GitHub Actions puede pedir un token OIDC: un JWT que GitHub firma
-//! y que dice qué repo, rama, entorno y workflow lo pidió. `hostingctl deploy
-//! serve` verifica la firma con las llaves públicas de GitHub, que el audience
-//! sea este servidor, que el token no haya caducado ni se haya usado antes, y
-//! que exista un permiso (`deploy oidc-add`) para ese repo, rama, entorno y
-//! workflow sobre la app pedida. No hay ningún secreto que robar en GitHub.
+//! y que dice qué repo, rama, entorno y workflow lo pidió. El agente recibe ese
+//! token de nubit-control dentro de un comando `app.deploy` ([`crate::ci_deploy`]),
+//! verifica la firma con las llaves públicas de GitHub, el audience, que no haya
+//! caducado ni se haya usado antes, y que exista un permiso (`deploy oidc-add`)
+//! para ese repo, rama, entorno y workflow sobre la app pedida. No hay ningún
+//! secreto que robar en GitHub, y Control no puede inventar un deploy.
 
 use std::{
     sync::Mutex,
@@ -23,7 +24,8 @@ const GITHUB_JWKS: &str = "https://token.actions.githubusercontent.com/.well-kno
 /// Workflow compartido de la organización que hace los deploys.
 pub const DEFAULT_WORKFLOW: &str =
     "nubitio/.github/.github/workflows/reusable-deploy-hostingctl-oidc.yml@refs/heads/main";
-pub const DEFAULT_LISTEN: &str = "127.0.0.1:9471";
+/// Audience que pide el workflow: la URL de deploys de nubit-control.
+pub const DEFAULT_AUDIENCE: &str = "https://deploy.nubit.io";
 /// Las llaves de GitHub se vuelven a pedir cada hora, o antes si llega un
 /// token firmado con una llave desconocida (como mucho una vez por minuto).
 const JWKS_TTL: Duration = Duration::from_secs(3600);
@@ -32,18 +34,17 @@ const JWKS_MIN_REFRESH: Duration = Duration::from_secs(60);
 const MAX_TOKEN_AGE_SECS: i64 = 10 * 60;
 const LEEWAY_SECS: u64 = 60;
 
+/// `[deploy_oidc]` en config.toml; sin la sección vale [`DEFAULT_AUDIENCE`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OidcConfig {
-    /// Audience que el workflow pide a GitHub; identifica a este servidor
-    /// (p. ej. su URL de deploy), así un token para otro servidor no sirve aquí.
+    /// Audience que el workflow pide a GitHub (la URL de deploys de Control).
     pub audience: String,
-    /// Dirección local donde escucha `deploy serve`; Caddy le pasa el tráfico.
-    #[serde(default = "default_listen")]
-    pub listen: String,
 }
 
-fn default_listen() -> String {
-    DEFAULT_LISTEN.to_string()
+impl OidcConfig {
+    pub fn audience(cfg: Option<&Self>) -> &str {
+        cfg.map_or(DEFAULT_AUDIENCE, |c| c.audience.as_str())
+    }
 }
 
 /// Claims del token de GitHub que usa hostingctl. GitHub manda los ids como texto.

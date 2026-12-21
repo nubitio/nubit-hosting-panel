@@ -7,8 +7,13 @@
 //! 3. consulta trabajos (Control espera hasta 20 s si no hay);
 //! 4. ejecuta cada comando bajo el lock del agente, lo registra y lo reporta.
 //!
+//! Los deploys pedidos desde GitHub Actions (`app.deploy`) se verifican al
+//! recibirlos y corren en un proceso aparte: el agente sigue atendiendo y
+//! reporta cada uno cuando termina.
+//!
 //! Si el binario fue reemplazado (auto-update), sale entre vueltas, nunca con
-//! un comando a medias; systemd lo vuelve a levantar con la versión nueva.
+//! un comando ni un deploy a medias; systemd lo vuelve a levantar con la
+//! versión nueva.
 
 pub mod client;
 pub mod command;
@@ -25,12 +30,13 @@ use std::{
 
 use color_eyre::eyre::{Context, Result, bail, eyre};
 
+use self::command::Outcome;
 use self::{
     client::{ControlClient, ReportOutcome},
     command::{AgentCommand, Executor, IspPaths, Profile},
     ispconfig::{DbDirectory, IspConfigConf},
 };
-use crate::{config::Config, deploy::DeployLock, store::Store};
+use crate::{ci_deploy, config::Config, deploy::DeployLock, oidc, store::Store};
 
 pub const UNIT_NAME: &str = "hostingctl-agent";
 pub const ENV_FILE: &str = "/etc/hostingctl/agent.env";
@@ -115,9 +121,14 @@ pub fn run(cfg: &Config, store: &Store) -> Result<()> {
 
     let mut last_inventory: Option<Instant> = None;
     let mut last_prune: Option<Instant> = None;
+    let verifier = oidc::Verifier::new(oidc::OidcConfig::audience(cfg.deploy_oidc.as_ref()));
+    let exe = std::env::current_exe()?;
+    let mut deploys: Vec<(AgentCommand, ci_deploy::Started)> = Vec::new();
 
     loop {
-        if binary.replaced() {
+        finish_deploys(store, &mut deploys);
+        // Con un deploy en curso no se sale: systemd mataría al proceso hijo.
+        if binary.replaced() && deploys.is_empty() {
             log(
                 "el binario cambió (auto-update): saliendo para que systemd arranque la versión nueva",
             );
@@ -161,6 +172,10 @@ pub fn run(cfg: &Config, store: &Store) -> Result<()> {
         // aunque Control no acepte resultados ahora; quedan en el diario.
         let mut reporting = true;
         for cmd in &commands {
+            if cmd.kind == ci_deploy::KIND {
+                start_deploy(store, &verifier, &exe, &mut deploys, cmd);
+                continue;
+            }
             if let Err(e) = process(store, &locks_dir, &executor, cmd) {
                 // Sin registro no se reporta nada: Control lo reenviará cuando
                 // venza la concesión, y el comando es idempotente.
@@ -240,6 +255,75 @@ pub fn process(
             .unwrap_or_default()
     ));
     journal::record(store, cmd, &outcome)
+}
+
+/// Verifica un `app.deploy` y lo arranca en segundo plano; si se rechaza, el
+/// rechazo queda en el diario para reportarlo.
+fn start_deploy(
+    store: &Store,
+    verifier: &oidc::Verifier,
+    exe: &Path,
+    deploys: &mut Vec<(AgentCommand, ci_deploy::Started)>,
+    cmd: &AgentCommand,
+) {
+    let known = journal::is_recorded(store, &cmd.id).unwrap_or(true)
+        || deploys.iter().any(|(running, _)| running.id == cmd.id);
+    if known {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp();
+    match ci_deploy::start(store, verifier, exe, &cmd.payload, now) {
+        Ok(started) => {
+            log(&format!(
+                "app.deploy id={}: {} por {}",
+                cmd.id, started.what, started.actor
+            ));
+            deploys.push((cmd.clone(), started));
+        }
+        Err(e) => {
+            log(&format!("app.deploy id={}: rechazado: {e}", cmd.id));
+            if let Err(e) = journal::record(store, cmd, &Outcome::failed(e.to_string())) {
+                log(&format!(
+                    "app.deploy id={}: no se pudo registrar: {e}",
+                    cmd.id
+                ));
+            }
+        }
+    }
+}
+
+/// Registra los deploys que terminaron; se reportan en el próximo `flush`.
+fn finish_deploys(store: &Store, deploys: &mut Vec<(AgentCommand, ci_deploy::Started)>) {
+    let mut i = 0;
+    while i < deploys.len() {
+        let Some(finished) = deploys[i].1.poll() else {
+            i += 1;
+            continue;
+        };
+        let (cmd, started) = deploys.remove(i);
+        let outcome = if finished.exit_code == 0 {
+            Outcome::succeeded(finished.output())
+        } else {
+            Outcome {
+                status: command::Status::Failed,
+                output: Some(finished.output()),
+                error: Some(format!(
+                    "el deploy terminó con código {}",
+                    finished.exit_code
+                )),
+            }
+        };
+        log(&format!(
+            "app.deploy id={}: {} terminó con código {}",
+            cmd.id, started.what, finished.exit_code
+        ));
+        if let Err(e) = journal::record(store, &cmd, &outcome) {
+            log(&format!(
+                "app.deploy id={}: no se pudo registrar: {e}",
+                cmd.id
+            ));
+        }
+    }
 }
 
 /// Reporta todo lo pendiente; se detiene en el primer error de red.

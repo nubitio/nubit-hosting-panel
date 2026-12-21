@@ -26,6 +26,7 @@ pub const NOT_KEPT: &[&str] = &[
     "database.rotate-password",
     "site.logs.read",
     "site.usage",
+    "app.deploy",
 ];
 
 /// Cómo aloja sitios este servidor.
@@ -57,8 +58,8 @@ impl Profile {
     /// `capabilities`, así Control sabe qué puede encolar aquí.
     pub fn capabilities(self) -> &'static [&'static str] {
         match self {
-            Profile::Containers => &["system.ping"],
-            Profile::IspConfig => &["system.ping", "site.logs.read", "site.usage"],
+            Profile::Containers => &["system.ping", "app.deploy"],
+            Profile::IspConfig => &["system.ping", "site.logs.read", "site.usage", "app.deploy"],
         }
     }
 }
@@ -213,6 +214,8 @@ impl Executor {
                     .map_or(site_ops::MAX_LOG_LINES, |n| n as usize);
                 site_ops::read_log(&root, &site.domain, &self.paths.log_root, source, lines)
             }
+            // Corre en segundo plano desde la vuelta del agente (crate::ci_deploy).
+            "app.deploy" => bail!("app.deploy is run by the agent loop, not by the executor"),
             other => bail!("`{other}` is advertised but not implemented"),
         }
     }

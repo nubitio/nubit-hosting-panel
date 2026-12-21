@@ -1,6 +1,7 @@
 mod agent;
 mod backup;
 mod caddy;
+mod ci_deploy;
 mod config;
 mod db;
 mod deploy;
@@ -15,7 +16,6 @@ mod offsite;
 mod oidc;
 mod schedule;
 mod secrets;
-mod serve;
 mod ssh;
 mod stack;
 mod store;
@@ -820,21 +820,6 @@ enum DeploySubcommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Activar los deploys desde GitHub Actions por OIDC e instalar su servicio
-    #[command(
-        after_help = "Ejemplo:\n  hostingctl deploy oidc-setup --audience https://deploy-ops.nubit.io\n\nCaddy debe pasar esa URL a la dirección --listen (por defecto 127.0.0.1:9471)."
-    )]
-    OidcSetup {
-        /// Audience que pide el workflow: la URL de deploy de este servidor
-        #[arg(long)]
-        audience: String,
-        /// Dirección local del servicio
-        #[arg(long, default_value = oidc::DEFAULT_LISTEN)]
-        listen: String,
-        /// Solo guardar la configuración, sin instalar ni arrancar el servicio
-        #[arg(long)]
-        no_service: bool,
-    },
     /// Dejar que un repo de GitHub despliegue una app (o corra un script) por OIDC
     #[command(
         after_help = "Ejemplos:\n  hostingctl deploy oidc-add vinka --repo nubitio/vinka --repo-id 123456 --app nubit/vinka\n  hostingctl deploy oidc-add dimexa --repo nubitio/dimexa --repo-id 654321 --hook /usr/local/bin/dimexa-deploy --workflow nubitio/dimexa/.github/workflows/deploy.yml@refs/heads/main\n\nEl id del repo: gh api repos/<dueño>/<repo> --jq .id"
@@ -870,8 +855,6 @@ enum DeploySubcommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Servicio que recibe los deploys por OIDC (lo arranca systemd)
-    Serve,
 }
 
 #[derive(Args)]
@@ -2323,7 +2306,7 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
             } => {
                 let app = find_app(store, &client, &slug)?;
                 let opts = deploy::Options {
-                    actor: serve::actor_from_env().unwrap_or_else(local_actor),
+                    actor: ci_deploy::actor_from_env().unwrap_or_else(local_actor),
                     registry: deploy::read_registry_auth(registry_user, token_stdin)?,
                     skip_tasks,
                 };
@@ -2457,50 +2440,6 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                 deploy::sync_authorized_keys(cfg, store)?;
                 println!("clave {} eliminada", name);
             }
-            DeploySubcommand::OidcSetup {
-                audience,
-                listen,
-                no_service,
-            } => {
-                let audience = audience.trim().to_string();
-                if !audience.starts_with("https://") {
-                    color_eyre::eyre::bail!(
-                        "el audience debe ser la URL https de deploy del servidor"
-                    );
-                }
-                let addr: std::net::SocketAddr = listen
-                    .parse()
-                    .map_err(|_| color_eyre::eyre::eyre!("dirección no válida: {listen}"))?;
-                let private = match addr.ip() {
-                    std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-                    std::net::IpAddr::V6(ip) => ip.is_loopback(),
-                };
-                if !private {
-                    color_eyre::eyre::bail!(
-                        "--listen debe ser local o privada (Caddy publica la URL)"
-                    );
-                }
-                let mut new_cfg = cfg.clone();
-                new_cfg.deploy_oidc = Some(oidc::OidcConfig { audience, listen });
-                new_cfg.save()?;
-                println!(
-                    "deploys por OIDC configurados en {}",
-                    Config::default_path()?.display()
-                );
-                if !no_service {
-                    let exe = std::env::current_exe()?;
-                    std::fs::write(serve::UNIT_PATH, serve::unit(&exe)).map_err(|e| {
-                        color_eyre::eyre::eyre!(
-                            "escribiendo {} (¿permisos de root?): {e}",
-                            serve::UNIT_PATH
-                        )
-                    })?;
-                    schedule::run_systemctl(&["daemon-reload"])?;
-                    schedule::run_systemctl(&["enable", "hostingctl-deploy.service"])?;
-                    schedule::run_systemctl(&["restart", "hostingctl-deploy.service"])?;
-                    println!("servicio hostingctl-deploy activo");
-                }
-            }
             DeploySubcommand::OidcAdd {
                 name,
                 repo,
@@ -2575,7 +2514,6 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                 store.delete_oidc_grant(&name)?;
                 println!("permiso {name} eliminado");
             }
-            DeploySubcommand::Serve => serve::serve(cfg)?,
         },
         Command::Wp(cmd) => match cmd.command {
             WpSubcommand::Provision {
@@ -4546,10 +4484,9 @@ mod tests {
             "stack env get efact MYSQL_PASSWORD",
             "stack secret get efact db_pass",
             "stack compose efact config",
-            "deploy serve",
             "deploy oidc-list",
             "deploy oidc-add x --repo a/b --repo-id 1 --app nubit/web",
-            "deploy oidc-setup --audience https://x",
+            "deploy oidc-delete x --yes",
             "stack compose efact -- exec database env",
             "app logs nubit vinka",
             "app shell nubit vinka",
