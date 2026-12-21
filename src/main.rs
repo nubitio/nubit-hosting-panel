@@ -13,6 +13,7 @@ mod images;
 mod mssql;
 mod offsite;
 mod schedule;
+mod secrets;
 mod ssh;
 mod stack;
 mod store;
@@ -26,7 +27,7 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand};
-use color_eyre::eyre::{Result, bail, eyre};
+use color_eyre::eyre::{Context, Result, bail, eyre};
 use rand::distr::{Alphanumeric, SampleString};
 
 use crate::{
@@ -113,6 +114,8 @@ enum Command {
     Image(ImageCommand),
     /// Respaldo de carpetas fuera del servidor (rustic: Wasabi, S3, SeaweedFS o un disco)
     Backup(BackupCommand),
+    /// Secretos en OpenBao: conectar este servidor, ver su estado y migrar los de la configuración
+    Secrets(SecretsCommand),
     /// Agente de nubit-control: recibe y aplica comandos de hosting
     Agent(AgentCli),
     /// Importar metadata del panel desde JSON
@@ -478,6 +481,42 @@ enum AutoUpdateSubcommand {
     Disable,
     /// Estado del timer y del último intento
     Status,
+}
+
+#[derive(Args)]
+struct SecretsCommand {
+    #[command(subcommand)]
+    command: SecretsSubcommand,
+}
+
+#[derive(Subcommand)]
+enum SecretsSubcommand {
+    /// Conectar este servidor a OpenBao con su identidad AppRole
+    Setup {
+        /// p. ej. https://144.91.106.48:8200
+        #[arg(long)]
+        addr: String,
+        /// CA de OpenBao (PEM); por defecto /etc/hostingctl/openbao/ca.crt
+        #[arg(long)]
+        ca_cert: Option<PathBuf>,
+        /// Leer de stdin el role-id y el secret-id, una línea cada uno
+        #[arg(long)]
+        credentials_stdin: bool,
+        /// Carpeta de las credenciales (por defecto /etc/hostingctl/openbao)
+        #[arg(long, hide = true)]
+        credentials_dir: Option<PathBuf>,
+    },
+    /// Conexión, identidad y cada secreto que usa la configuración (sin valores)
+    Status,
+    /// Pasar a OpenBao las claves y la contraseña del respaldo y dejar solo referencias
+    MigrateBackup {
+        /// Ruta en OpenBao, p. ej. servers/innves/backup; no debe existir
+        #[arg(long)]
+        path: String,
+        /// Leer de stdin un token de un solo uso con permiso de escritura en esa ruta
+        #[arg(long)]
+        token_stdin: bool,
+    },
 }
 
 #[derive(Args)]
@@ -2034,6 +2073,7 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
         },
         Command::Env(cmd) => run_env(cfg, store, cmd.command)?,
         Command::Backup(cmd) => run_backup(cfg, cmd.command)?,
+        Command::Secrets(cmd) => run_secrets(cfg, cmd.command)?,
         Command::Stack(cmd) => run_stack(store, cmd.command)?,
         Command::DeploySsh { key } => deploy::serve_ssh(cfg, store, &key)?,
         Command::OpsSsh { key } => serve_ops_ssh(cfg, store, &key)?,
@@ -3408,34 +3448,47 @@ fn current_binary(binary: Option<String>) -> Result<String> {
 }
 
 fn print_offsite(off: &offsite::OffsiteConfig) {
+    // Una referencia a OpenBao se muestra; un secreto guardado aquí, no.
+    // Solo recibe si falta y si es referencia: el valor nunca llega a la salida.
+    let stored_label = |empty: bool, reference: bool, missing: &'static str| -> &'static str {
+        if empty {
+            missing
+        } else if reference {
+            "en OpenBao (hostingctl secrets status)"
+        } else {
+            "guardada"
+        }
+    };
     println!("almacenamiento: {}", off.location());
     if off.kind == offsite::StorageKind::S3 {
         println!("región:         {}", off.region);
         println!(
             "access key:     {}",
             if off.access_key_id.is_empty() {
-                "(falta)"
+                "(falta)".to_string()
+            } else if secrets::is_ref(&off.access_key_id) {
+                format!("en OpenBao ({})", off.access_key_id.trim())
             } else {
-                off.access_key_id.as_str()
+                off.access_key_id.clone()
             }
         );
         println!(
             "secret key:     {}",
-            if off.secret_access_key.is_empty() {
+            stored_label(
+                off.secret_access_key.is_empty(),
+                secrets::is_ref(&off.secret_access_key),
                 "(falta)"
-            } else {
-                "guardada"
-            }
+            )
         );
         println!("path-style:     {}", off.path_style);
     }
     println!(
         "contraseña:     {}",
-        if off.password.is_empty() {
+        stored_label(
+            off.password.is_empty(),
+            secrets::is_ref(&off.password),
             "(sin inicializar)"
-        } else {
-            "guardada"
-        }
+        )
     );
     println!("carpetas:       {}", off.paths.join(", "));
     println!("excluir:        {}", off.excludes.join(", "));
@@ -3461,12 +3514,210 @@ fn print_offsite(off: &offsite::OffsiteConfig) {
     );
 }
 
+fn run_secrets(cfg: &Config, command: SecretsSubcommand) -> Result<()> {
+    match command {
+        SecretsSubcommand::Setup {
+            addr,
+            ca_cert,
+            credentials_stdin,
+            credentials_dir,
+        } => {
+            let mut bao = secrets::OpenBaoConfig::new(&addr, ca_cert);
+            if let Some(dir) = credentials_dir {
+                bao.role_id_file = dir.join("role-id");
+                bao.secret_id_file = dir.join("secret-id");
+            }
+            if credentials_stdin {
+                let mut stdin = std::io::stdin().lines();
+                let mut next_line = |what: &str| -> Result<String> {
+                    let line = stdin
+                        .next()
+                        .transpose()?
+                        .map(|l| l.trim().to_string())
+                        .unwrap_or_default();
+                    if line.is_empty() {
+                        bail!("{what} vacío en stdin");
+                    }
+                    Ok(line)
+                };
+                let role_id = next_line("role-id")?;
+                let secret_id = next_line("secret-id")?;
+                write_private(&bao.role_id_file, &role_id)?;
+                write_private(&bao.secret_id_file, &secret_id)?;
+            }
+            let mut client = secrets::Client::new(&bao)?;
+            let (policies, _) = client
+                .whoami()
+                .map_err(|e| eyre!("no se pudo entrar a OpenBao: {e}"))?;
+            let mut next = cfg.clone();
+            next.openbao = Some(bao.clone());
+            next.save()?;
+            println!(
+                "✓ conectado a {} (políticas: {})",
+                bao.addr,
+                policies.join(", ")
+            );
+        }
+        SecretsSubcommand::Status => {
+            let Some(bao) = &cfg.openbao else {
+                println!("este servidor no está conectado a OpenBao: hostingctl secrets setup");
+                return Ok(());
+            };
+            println!("OpenBao:   {}", bao.addr);
+            match secrets::Client::lenient(bao).whoami() {
+                Ok((policies, ttl)) => println!(
+                    "identidad: AppRole, políticas {} (token por {} min)",
+                    policies.join(", "),
+                    ttl / 60
+                ),
+                Err(e) => println!("identidad: ✗ {e}"),
+            }
+            let refs = config_refs(cfg);
+            if refs.is_empty() {
+                println!("la configuración no usa secretos de OpenBao todavía");
+            }
+            let mut resolver = secrets::Resolver::for_config(cfg)?;
+            let mut failed = false;
+            for (name, r) in refs {
+                let state = match r.and_then(|r| resolver.resolve_ref(&r).map(|(_, o)| (r, o))) {
+                    Ok((r, secrets::Origin::OpenBao)) => format!("✓ {}", r.to_value()),
+                    Ok((r, secrets::Origin::LocalCopy { fetched_at })) => {
+                        failed = true;
+                        format!(
+                            "! {} (copia local del {})",
+                            r.to_value(),
+                            fetched_at.format("%Y-%m-%d %H:%M UTC")
+                        )
+                    }
+                    Err(e) => {
+                        failed = true;
+                        format!("✗ {e:#}")
+                    }
+                };
+                println!("  {name:<28} {state}");
+            }
+            if failed {
+                bail!("hay secretos que no se leyeron de OpenBao");
+            }
+        }
+        SecretsSubcommand::MigrateBackup { path, token_stdin } => {
+            secrets::validate_path(&path)?;
+            let bao = cfg
+                .openbao
+                .clone()
+                .ok_or_else(|| eyre!("primero conecta el servidor: hostingctl secrets setup"))?;
+            let mut next = cfg.clone();
+            let off = next
+                .offsite
+                .as_mut()
+                .ok_or_else(|| eyre!("no hay respaldo configurado"))?;
+            let fields: Vec<(&str, String)> = off
+                .secret_fields()
+                .into_iter()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(k, v)| (k, v.clone()))
+                .collect();
+            if fields.is_empty() {
+                bail!("el respaldo no tiene secretos que migrar");
+            }
+            if let Some((k, _)) = fields.iter().find(|(_, v)| secrets::is_ref(v)) {
+                bail!("{k} ya está en OpenBao; nada que migrar");
+            }
+            if !token_stdin {
+                bail!("falta --token-stdin: un token de un solo uso con escritura en {path}");
+            }
+            let token = read_stdin_line("token")?;
+            let data: secrets::Secret = fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect();
+
+            let mut writer = secrets::Client::with_token(&bao, &token)?;
+            writer
+                .write(&path, &data, true)
+                .map_err(|e| eyre!("no se escribió en {path}: {e}"))?;
+            if let Err(e) = writer.revoke_self() {
+                eprintln!("aviso: no se revocó el token de un solo uso: {e}");
+            }
+
+            // Lo que cuenta es que el servidor, con su propia identidad, lo lea igual.
+            let mut resolver = secrets::Resolver::for_config(cfg)?;
+            for (k, v) in &fields {
+                let r = secrets::SecretRef::new(&path, k)?;
+                let (read, origin) = resolver.resolve_ref(&r).wrap_err_with(|| {
+                    format!("{path} quedó escrito pero este servidor no puede leerlo; la configuración no cambió")
+                })?;
+                if origin != secrets::Origin::OpenBao || &read != v {
+                    bail!("{path}#{k} no coincide al leerlo de vuelta; la configuración no cambió");
+                }
+            }
+            for (k, _) in &fields {
+                let value = secrets::SecretRef::new(&path, k)?.to_value();
+                match *k {
+                    "access_key_id" => off.access_key_id = value,
+                    "secret_access_key" => off.secret_access_key = value,
+                    "password" => off.password = value,
+                    _ => unreachable!(),
+                }
+            }
+            next.save()?;
+            println!(
+                "✓ {} secretos del respaldo en OpenBao ({path}); la configuración guarda solo referencias",
+                fields.len()
+            );
+            println!("  comprueba: hostingctl backup storage test");
+        }
+    }
+    Ok(())
+}
+
+/// Cada valor de la configuración que es una referencia `openbao:`.
+fn config_refs(cfg: &Config) -> Vec<(String, Result<secrets::SecretRef>)> {
+    let mut out = Vec::new();
+    if let Some(off) = &cfg.offsite {
+        for (name, value) in off.secret_fields() {
+            if let Some(r) = secrets::SecretRef::parse(value) {
+                out.push((format!("respaldo.{name}"), r));
+            }
+        }
+    }
+    out
+}
+
+/// Archivo solo para root (0600) en una carpeta 0700.
+fn write_private(path: &Path, value: &str) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    std::io::Write::write_all(&mut f, format!("{value}\n").as_bytes())?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
 fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
     offsite::init_logging();
     let configured = || {
         cfg.offsite
             .clone()
             .ok_or_else(|| eyre!("no hay almacenamiento configurado: hostingctl backup storage set (o la TUI, pestaña Backups, tecla o)"))
+    };
+    // Para operar: con los secretos de OpenBao en memoria. La configuración en
+    // disco conserva las referencias.
+    let resolved = |off: &offsite::OffsiteConfig| -> Result<offsite::OffsiteConfig> {
+        let mut resolver = secrets::Resolver::for_config(cfg)?;
+        let out = off.resolved(&mut resolver);
+        for warning in &resolver.warnings {
+            eprintln!("aviso: {warning}");
+        }
+        out
     };
     match command {
         BackupSubcommand::Storage { command } => match command {
@@ -3548,7 +3799,7 @@ fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
                 }
             }
             StorageSubcommand::Test => {
-                let off = configured()?;
+                let off = resolved(&configured()?)?;
                 println!("probando {} ...", off.location());
                 match offsite::probe(&off)? {
                     offsite::Probe::Empty => {
@@ -3571,8 +3822,14 @@ fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
                 eyre!("primero configura el almacenamiento: hostingctl backup storage set")
             })?;
             if password_stdin {
+                if secrets::is_ref(&off.password) {
+                    bail!(
+                        "la contraseña del repositorio está en OpenBao ({}); no se reemplaza",
+                        off.password.trim()
+                    );
+                }
                 let password = read_stdin_line("contraseña")?;
-                offsite::verify_password(off, &password)?;
+                offsite::verify_password(&resolved(off)?, &password)?;
                 off.password = password;
                 next.save()?;
                 println!("✓ repositorio existente adoptado; contraseña guardada");
@@ -3583,7 +3840,7 @@ fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
                     );
                 }
                 let password = Alphanumeric.sample_string(&mut rand::rng(), 40);
-                offsite::init(off, &password)?;
+                offsite::init(&resolved(off)?, &password)?;
                 off.password = password.clone();
                 let location = off.location();
                 next.save()?;
@@ -3596,7 +3853,7 @@ fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
             }
         }
         BackupSubcommand::Run { dry_run } => {
-            let off = configured()?;
+            let off = resolved(&configured()?)?;
             println!(
                 "respaldando {} → {}{} ...",
                 off.paths.join(", "),
@@ -3627,12 +3884,12 @@ fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
             }
         }
         BackupSubcommand::Prune => {
-            let off = configured()?;
+            let off = resolved(&configured()?)?;
             let stats = offsite::prune(&off)?;
             println!("✓ poda terminada ({stats})");
         }
         BackupSubcommand::Snapshots => {
-            let off = configured()?;
+            let off = resolved(&configured()?)?;
             let snaps = offsite::snapshots(&off)?;
             println!(
                 "{:<10} {:<20} {:<20} {:>10}  carpetas",
@@ -3656,7 +3913,7 @@ fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
             println!("{} snapshots", snaps.len());
         }
         BackupSubcommand::Check { read_data } => {
-            let off = configured()?;
+            let off = resolved(&configured()?)?;
             offsite::check(&off, read_data.as_deref())?;
             println!("✓ repositorio sin errores");
         }
@@ -3665,7 +3922,7 @@ fn run_backup(cfg: &Config, command: BackupSubcommand) -> Result<()> {
             to,
             dry_run,
         } => {
-            let off = configured()?;
+            let off = resolved(&configured()?)?;
             offsite::restore(&off, &snapshot, &to, dry_run)?;
             println!(
                 "✓ {snapshot} {} en {}",

@@ -27,6 +27,7 @@
 - Deploys blue/green sin downtime desde CI (`deploy`), con historial, rollback y claves SSH limitadas por app.
 - Agente de nubit-control (`agent`): recibe y aplica comandos de hosting con el contrato de nubit-agent.
 - Respaldo de carpetas fuera del servidor (`backup` y la TUI, pestaña Backups) con rustic: cifrado, deduplicado y comprimido, en Wasabi u otro S3 (SeaweedFS, MinIO) o en un disco.
+- Secretos de la configuración en OpenBao (`secrets`), con copia local para cuando OpenBao no responde.
 - Auto-update con timer de systemd (`auto-update enable`), que no interrumpe deploys y vuelve a la versión anterior si la nueva no arranca.
 - CI con `cargo fmt --check`, `cargo clippy` y `cargo test`.
 - GitHub Actions release Linux-only con artefactos `.tar.gz`, checksums e `install.sh`.
@@ -624,6 +625,33 @@ curl -X PUT --aws-sigv4 aws:amz:us-east-1:s3 --user "$S3_KEY:$S3_SECRET" http://
 printf '%s\n' "$S3_SECRET" | hostingctl backup storage set --endpoint http://127.0.0.1:8333 --bucket hostingctl-dev \
   --prefix dev --access-key-id "$S3_KEY" --secret-stdin --path-style true --paths "$PWD/src"
 hostingctl backup storage test && hostingctl backup init && hostingctl backup run
+```
+
+## Secretos en OpenBao
+
+OpenBao es la única fuente de verdad de los secretos de máquina (POL-002). Un valor de `config.toml` puede ser una
+referencia `openbao:<ruta>#<campo>` en vez del secreto, p. ej. `openbao:servers/innves/backup#secret_access_key`;
+la ruta es relativa al montaje KV v2 `kv`. Hoy lo usan las claves y la contraseña del respaldo fuera del servidor.
+
+- **Identidad del servidor**: AppRole, con un rol y una política por servidor que solo lee `kv/data/servers/<servidor>/*`,
+  atados a la IP del servidor. El role-id y el secret-id quedan en `/etc/hostingctl/openbao/` (0600, carpeta 0700) y
+  el token que se obtiene vive solo en memoria.
+- **Copia local**: cada lectura correcta deja una copia en `<carpeta de datos>/secrets-cache/` (0600). Se usa solo si
+  OpenBao no responde (red, sellado, 5xx o configuración local rota), con un aviso en el log; si OpenBao responde
+  que no (permiso retirado o secreto borrado), la copia se borra y la operación falla. El `doctor` diario falla
+  mientras algún secreto salga de la copia, así SigNoz avisa antes de que envejezca.
+- La configuración en disco guarda las referencias: los secretos resueltos solo existen en memoria.
+
+```sh
+# Conectar el servidor (el administrador genera las credenciales y las pasa por stdin)
+printf '%s\n%s\n' "$ROLE_ID" "$SECRET_ID" | hostingctl secrets setup --addr https://<openbao>:8200 \
+  --ca-cert /etc/hostingctl/openbao/ca.crt --credentials-stdin
+
+# Pasar los secretos del respaldo a OpenBao: un token de un solo uso que solo puede crear rutas nuevas
+# del servidor; no reemplaza una ruta que ya existe y no cambia la configuración si el servidor no lo lee igual.
+printf '%s\n' "$TOKEN" | hostingctl secrets migrate-backup --path servers/<servidor>/backup --token-stdin
+
+hostingctl secrets status   # conexión, identidad y cada referencia (sin valores)
 ```
 
 ## Limpieza de imágenes
