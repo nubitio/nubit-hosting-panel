@@ -48,6 +48,9 @@ pub struct Config {
     /// `openbao:<ruta>#<campo>` de esta configuración se leen de ahí.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub openbao: Option<crate::secrets::OpenBaoConfig>,
+    /// Deploys desde GitHub Actions por OIDC: `hostingctl deploy serve`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_oidc: Option<crate::oidc::OidcConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +111,7 @@ impl Config {
             deploy_authorized_keys: default_deploy_authorized_keys(),
             offsite: None,
             openbao: None,
+            deploy_oidc: None,
         })
     }
 

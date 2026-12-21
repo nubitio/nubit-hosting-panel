@@ -286,6 +286,39 @@ handle @vinka {
 
 Cabeceras, orden de rutas y el resto del sitio siguen en el Caddyfile; los deploys solo cambian el upstream del snippet. La página de actualización (`hostingctl_resilience`) es por sitio: agrégala con `import hostingctl_resilience` en el bloque del dominio si la quieres ahí. El log de acceso (`hostingctl_access_log`) también: el bloque del dominio debe importarlo.
 
+### Deploys por OIDC, sin llaves en GitHub
+
+Cada job de GitHub Actions puede pedirle a GitHub un token OIDC firmado que dice de qué repo, rama, entorno y workflow viene. `hostingctl deploy serve` lo verifica y despliega solo lo que ese repo tiene permitido. En GitHub no se guarda ninguna llave, y el servidor no necesita el puerto 22 abierto a internet.
+
+```sh
+# Una vez por servidor: la URL de deploy (el audience que pedirá el workflow) y el servicio de systemd.
+hostingctl deploy oidc-setup --audience https://deploy-ops.nubit.io
+
+# Una vez por repo: qué app puede desplegar. El id: gh api repos/nubitio/vinka --jq .id
+hostingctl deploy oidc-add vinka --repo nubitio/vinka --repo-id 123456 --app nubit/vinka
+hostingctl deploy oidc-list
+```
+
+Caddy publica la URL y pasa el tráfico a `--listen` (por defecto `127.0.0.1:9471`; si Caddy corre en Docker, la IP del host en la red de Caddy). Sin buffer, para que el log del deploy llegue mientras avanza:
+
+```caddy
+deploy-ops.nubit.io {
+  reverse_proxy 172.18.0.1:9471 {
+    flush_interval -1
+  }
+}
+```
+
+Un token pasa si:
+
+- La firma es de GitHub (llaves de `token.actions.githubusercontent.com`, solo RS256), el audience es la URL de este servidor, no caducó, tiene menos de 10 minutos y no se usó antes (cada `jti` vale una vez).
+- Viene de un runner de GitHub (no autoalojado) y no de un `pull_request` ni de un `pull_request_target`.
+- Hay un permiso con el mismo repo **y** el mismo id de repo (un repo borrado y vuelto a crear con el mismo nombre no lo hereda), la rama (`--ref`, por defecto `refs/heads/main`), el entorno de GitHub (`--environment`, por defecto `production`; ahí aplican sus reglas de protección) y el workflow (`--workflow`, por defecto el compartido `nubitio/.github/.github/workflows/reusable-deploy-hostingctl-oidc.yml@refs/heads/main`).
+
+Aceptado el token, corre `hostingctl deploy run` con la imagen pedida (sigue valiendo solo el repositorio de imágenes de `deploy setup`) y el token del registro por stdin, y devuelve el log a medida que avanza. La última línea es `hostingctl-exit: <código>`. El historial guarda `oidc:<repo>@<commit> run <id>/<intento> by <usuario>`, y el journal (`journalctl -u hostingctl-deploy`) cada petición aceptada o rechazada.
+
+Para lo que no es una app de hostingctl (p. ej. un stack que despliega su propio script), `--hook <script>` en vez de `--app`: el workflow pide `{"hook": "<nombre del permiso>"}` y el script recibe `deploy <commit> <usuario>` (los dos salen del token firmado) y el token del registro por stdin.
+
 ### Autorizar a GitHub Actions
 
 ```sh

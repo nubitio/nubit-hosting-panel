@@ -196,7 +196,7 @@ pub fn job_status(job: &Job) -> Result<TimerStatus> {
     })
 }
 
-fn run_systemctl(args: &[&str]) -> Result<()> {
+pub(crate) fn run_systemctl(args: &[&str]) -> Result<()> {
     let status = Command::new("systemctl")
         .args(args)
         .status()
