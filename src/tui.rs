@@ -3239,7 +3239,8 @@ fn stack_var_form(
 fn register_stack(store: &Store, name: &str, dir: &str, project: Option<String>) -> Result<String> {
     let dir = fs::canonicalize(dir).map_err(|e| color_eyre::eyre::eyre!("{dir}: {e}"))?;
     let project = project.unwrap_or_else(|| stack::guess_project(&dir));
-    let added = store.add_stack(name, &dir, &project, None, None)?;
+    let files = stack::detect_compose_files(&project);
+    let added = store.add_stack(name, &dir, &project, &files, None)?;
     if let Err(e) = stack::model(&added) {
         store.delete_stack(name)?;
         return Err(e.wrap_err("compose no pudo leer el proyecto; no se registró"));
@@ -5273,9 +5274,7 @@ fn draw_stack_modal(frame: &mut Frame, st: &mut StackModal, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(tabs)), chunks[0]);
     let path = match st.view {
         StackView::Vars => stack::env_path(&st.stack).display().to_string(),
-        _ => stack::compose_file(&st.stack)
-            .map(|p| p.display().to_string())
-            .unwrap_or_default(),
+        _ => stack::compose_files_label(&st.stack).unwrap_or_default(),
     };
     frame.render_widget(
         Paragraph::new(format!(" {path}")).style(Style::default().fg(Color::DarkGray)),
@@ -6123,7 +6122,7 @@ mod tests {
                 name: "efact".into(),
                 dir: "/nonexistent".into(),
                 project: "efact".into(),
-                compose_file: Some("/nonexistent/compose.yml".into()),
+                compose_files: vec!["/nonexistent/compose.yml".into()],
                 env_file: None,
                 created_at: chrono::Utc::now(),
             },

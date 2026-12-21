@@ -249,9 +249,10 @@ enum StackSubcommand {
         /// Nombre del proyecto de compose (por defecto, el de sus contenedores o la carpeta)
         #[arg(long)]
         project: Option<String>,
-        /// Archivo de compose (por defecto compose.yml / docker-compose.yml de la carpeta)
-        #[arg(long)]
-        file: Option<PathBuf>,
+        /// Archivo de compose, repetible y en orden de `-f` (por defecto, los que usan
+        /// sus contenedores; si no, compose.yml / docker-compose.yml de la carpeta)
+        #[arg(long = "file")]
+        files: Vec<PathBuf>,
         /// Archivo de interpolación (por defecto <carpeta>/.env)
         #[arg(long)]
         env_file: Option<PathBuf>,
@@ -280,6 +281,14 @@ enum StackSubcommand {
     /// Qué servicios tienen cambios sin aplicar
     Status {
         name: String,
+    },
+    /// `docker compose <args>` del stack con sus secretos de OpenBao resueltos
+    /// (para scripts de deploy propios: compose solo no resuelve las referencias)
+    Compose {
+        name: String,
+        /// Argumentos para docker compose, después de `--`
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<String>,
     },
     /// Recrear los servicios con cambios pendientes (muestra el plan y pide confirmar)
     Apply {
@@ -2936,13 +2945,20 @@ fn run_stack(store: &Store, command: StackSubcommand) -> Result<()> {
             name,
             dir,
             project,
-            file,
+            files,
             env_file,
         } => {
             let dir = std::fs::canonicalize(&dir).map_err(|e| eyre!("{}: {e}", dir.display()))?;
             let project = project.unwrap_or_else(|| stack::guess_project(&dir));
-            let added =
-                store.add_stack(&name, &dir, &project, file.as_deref(), env_file.as_deref())?;
+            let files = if files.is_empty() {
+                stack::detect_compose_files(&project)
+            } else {
+                files
+                    .iter()
+                    .map(|f| std::fs::canonicalize(f).map_err(|e| eyre!("{}: {e}", f.display())))
+                    .collect::<Result<Vec<_>>>()?
+            };
+            let added = store.add_stack(&name, &dir, &project, &files, env_file.as_deref())?;
             // Validar que compose entiende el proyecto; si no, no queda registrado.
             if let Err(e) = stack::model(&added) {
                 store.delete_stack(&name)?;
@@ -2951,7 +2967,7 @@ fn run_stack(store: &Store, command: StackSubcommand) -> Result<()> {
             let containers = stack::container_count(&project);
             println!(
                 "stack {name}: proyecto {project}, {} ({containers} contenedores)",
-                stack::compose_file(&added)?.display(),
+                stack::compose_files_label(&added)?,
             );
             if containers == 0 {
                 println!(
@@ -3034,6 +3050,12 @@ fn run_stack(store: &Store, command: StackSubcommand) -> Result<()> {
             }
         }
         StackSubcommand::Status { name } => stack::print_status(&store.stack(&name)?)?,
+        StackSubcommand::Compose { name, args } => {
+            let code = stack::passthrough(&store.stack(&name)?, &args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         StackSubcommand::Apply {
             name,
             services,
@@ -3288,7 +3310,10 @@ fn ops_allows(command: &Command) -> bool {
                     | StackSecretSubcommand::Set { .. }
                     | StackSecretSubcommand::History { .. }
             ),
-            StackSubcommand::Add { .. } | StackSubcommand::Delete { .. } => false,
+            // `compose` acepta cualquier argumento: `config` o `exec` mostrarían secretos.
+            StackSubcommand::Add { .. }
+            | StackSubcommand::Delete { .. }
+            | StackSubcommand::Compose { .. } => false,
         },
         Command::Image(cmd) => matches!(
             cmd.command,
@@ -4278,6 +4303,40 @@ mod tests {
     }
 
     #[test]
+    fn stack_compose_passes_every_argument_through() {
+        let cli = Cli::try_parse_from([
+            "hostingctl",
+            "stack",
+            "compose",
+            "dimexa",
+            "--",
+            "up",
+            "-d",
+            "--no-deps",
+            "--pull",
+            "never",
+            "web",
+        ])
+        .unwrap();
+        let Command::Stack(StackCommand {
+            command: StackSubcommand::Compose { name, args },
+        }) = cli.command
+        else {
+            panic!("no es stack compose");
+        };
+        assert_eq!(name, "dimexa");
+        assert_eq!(args, ["up", "-d", "--no-deps", "--pull", "never", "web"]);
+        // Sin `--` también: las opciones son de compose, no de hostingctl.
+        let cli =
+            Cli::try_parse_from(["hostingctl", "stack", "compose", "x", "pull", "-q"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Stack(StackCommand { command: StackSubcommand::Compose { ref args, .. } }) if args == &["pull", "-q"]
+        ));
+        assert!(Cli::try_parse_from(["hostingctl", "stack", "compose", "x"]).is_err());
+    }
+
+    #[test]
     fn ops_keys_operate_without_seeing_secrets() {
         for allowed in [
             "status",
@@ -4313,6 +4372,8 @@ mod tests {
             "stack env list efact --reveal",
             "stack env get efact MYSQL_PASSWORD",
             "stack secret get efact db_pass",
+            "stack compose efact config",
+            "stack compose efact -- exec database env",
             "app logs nubit vinka",
             "app shell nubit vinka",
             "doctor auto disable",
