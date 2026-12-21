@@ -570,20 +570,70 @@ pub fn env_path(stack: &Stack) -> PathBuf {
         .unwrap_or_else(|| stack.dir.join(".env"))
 }
 
-pub fn compose_file(stack: &Stack) -> Result<PathBuf> {
-    if let Some(file) = &stack.compose_file {
-        return Ok(file.clone());
+/// Archivos de compose del stack, en el orden de `-f`.
+pub fn compose_files(stack: &Stack) -> Result<Vec<PathBuf>> {
+    if !stack.compose_files.is_empty() {
+        return Ok(stack.compose_files.clone());
     }
     COMPOSE_FILES
         .iter()
         .map(|f| stack.dir.join(f))
         .find(|p| p.exists())
+        .map(|p| vec![p])
         .ok_or_else(|| {
             eyre!(
                 "no hay compose.yml ni docker-compose.yml en {}",
                 stack.dir.display()
             )
         })
+}
+
+/// Los archivos de compose para mostrar: `a.yml + b.yml`.
+pub fn compose_files_label(stack: &Stack) -> Result<String> {
+    Ok(compose_files(stack)?
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(" + "))
+}
+
+/// Los archivos con que compose creó los contenedores del proyecto (label
+/// `com.docker.compose.project.config_files`), si todos existen todavía. Así un
+/// stack levantado con `-f compose.yml -f limits.yml` se registra con los dos.
+pub fn detect_compose_files(project: &str) -> Vec<PathBuf> {
+    let Ok(out) = Command::new("docker")
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            &format!("label=com.docker.compose.project={project}"),
+            "--format",
+            "{{.Label \"com.docker.compose.project.config_files\"}}",
+        ])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut sets: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    sets.sort_unstable();
+    sets.dedup();
+    usable_config_files(&sets)
+}
+
+/// Un solo juego de archivos para todo el proyecto, y que existan todos; si no,
+/// nada (se usa el compose por defecto o el `--file` que se dé).
+fn usable_config_files(sets: &[&str]) -> Vec<PathBuf> {
+    let [only] = sets else {
+        return Vec::new();
+    };
+    let files: Vec<PathBuf> = only.split(',').map(PathBuf::from).collect();
+    if files.iter().all(|f| f.is_file()) {
+        files
+    } else {
+        Vec::new()
+    }
 }
 
 /// `docker compose` del stack. Con `interpolate`, las variables del `.env` que
@@ -596,9 +646,10 @@ fn compose(stack: &Stack, interpolate: bool) -> Result<Command> {
         .arg("-p")
         .arg(&stack.project)
         .arg("--project-directory")
-        .arg(&stack.dir)
-        .arg("-f")
-        .arg(compose_file(stack)?);
+        .arg(&stack.dir);
+    for file in compose_files(stack)? {
+        cmd.arg("-f").arg(file);
+    }
     let env = env_path(stack);
     if env.exists() {
         if interpolate {
@@ -610,6 +661,19 @@ fn compose(stack: &Stack, interpolate: bool) -> Result<Command> {
         cmd.arg("--env-file").arg(env);
     }
     Ok(cmd)
+}
+
+/// `stack compose`: `docker compose` del stack con estos argumentos, con los
+/// secretos de OpenBao resueltos y la terminal heredada. Para scripts que hoy
+/// llaman a compose directo (un deploy propio): sin esto, compose leería las
+/// referencias `openbao:` del `.env` como si fueran los valores. Devuelve el
+/// código de salida de compose.
+pub fn passthrough(stack: &Stack, args: &[String]) -> Result<i32> {
+    let status = compose(stack, true)?
+        .args(args)
+        .status()
+        .wrap_err("no se pudo ejecutar docker compose")?;
+    Ok(status.code().unwrap_or(1))
 }
 
 fn compose_output(stack: &Stack, args: &[&str]) -> Result<(String, String)> {
@@ -1156,7 +1220,7 @@ pub fn print_check(stack: &Stack) -> Result<bool> {
     let model = model(stack)?;
     println!(
         "{} — servicios: {}",
-        compose_file(stack)?.display(),
+        compose_files_label(stack)?,
         model.services.join(", ")
     );
     let missing = model.missing(&env);
@@ -1272,6 +1336,25 @@ pub fn report_saved(stack: &Stack, what: &str, changes: &Diff, warnings: &[Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detected_compose_files_need_one_set_that_exists() {
+        let dir = std::env::temp_dir().join(format!("stackfiles-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("compose.yml"), dir.join("limits.yml"));
+        fs::write(&a, "").unwrap();
+        fs::write(&b, "").unwrap();
+        let set = format!("{},{}", a.display(), b.display());
+        assert_eq!(usable_config_files(&[&set]), vec![a.clone(), b.clone()]);
+        // Contenedores creados con juegos distintos: no se adivina.
+        let other = a.display().to_string();
+        assert!(usable_config_files(&[&set, &other]).is_empty());
+        // Un archivo que ya no existe (Portainer lo borró): tampoco.
+        let gone = format!("{},{}", a.display(), dir.join("nope.yml").display());
+        assert!(usable_config_files(&[&gone]).is_empty());
+        assert!(usable_config_files(&[]).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn dotenv_parses_quotes_comments_export_and_multiline() {

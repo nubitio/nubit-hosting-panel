@@ -158,8 +158,9 @@ pub struct Stack {
     pub dir: std::path::PathBuf,
     /// Nombre del proyecto de compose (label `com.docker.compose.project`).
     pub project: String,
-    /// Archivo de compose; sin él se busca el de compose por defecto en `dir`.
-    pub compose_file: Option<std::path::PathBuf>,
+    /// Archivos de compose en orden (`-f` repetido); vacío: el de compose por
+    /// defecto en `dir`. En la base van en la columna `compose_file`, uno por línea.
+    pub compose_files: Vec<std::path::PathBuf>,
     /// Archivo de interpolación; sin él, `<dir>/.env`.
     pub env_file: Option<std::path::PathBuf>,
     pub created_at: DateTime<Utc>,
@@ -1341,16 +1342,24 @@ impl Store {
         name: &str,
         dir: &std::path::Path,
         project: &str,
-        compose_file: Option<&std::path::Path>,
+        compose_files: &[std::path::PathBuf],
         env_file: Option<&std::path::Path>,
     ) -> Result<Stack> {
+        if compose_files
+            .iter()
+            .any(|f| f.to_string_lossy().contains('\n'))
+        {
+            color_eyre::eyre::bail!(
+                "un archivo de compose no puede tener saltos de línea en su ruta"
+            );
+        }
         validate_slug(name)?;
         let stack = Stack {
             id: Uuid::new_v4().to_string(),
             name: name.to_string(),
             dir: dir.to_path_buf(),
             project: project.to_string(),
-            compose_file: compose_file.map(|p| p.to_path_buf()),
+            compose_files: compose_files.to_vec(),
             env_file: env_file.map(|p| p.to_path_buf()),
             created_at: Utc::now(),
         };
@@ -1364,7 +1373,7 @@ impl Store {
                     stack.name,
                     stack.dir.display().to_string(),
                     stack.project,
-                    path(&stack.compose_file),
+                    join_paths(&stack.compose_files),
                     path(&stack.env_file),
                     stack.created_at.to_rfc3339()
                 ],
@@ -1394,7 +1403,7 @@ impl Store {
                     name: row.get(1)?,
                     dir: std::path::PathBuf::from(row.get::<_, String>(2)?),
                     project: row.get(3)?,
-                    compose_file: compose.map(std::path::PathBuf::from),
+                    compose_files: split_paths(compose.as_deref()),
                     env_file: env.map(std::path::PathBuf::from),
                     created_at: row.get(6)?,
                 })
@@ -1578,6 +1587,26 @@ fn parse_dt(raw: String) -> rusqlite::Result<DateTime<Utc>> {
         })
 }
 
+/// Archivos de compose de un stack en la columna `compose_file`: uno por línea.
+fn join_paths(files: &[std::path::PathBuf]) -> Option<String> {
+    (!files.is_empty()).then(|| {
+        files
+            .iter()
+            .map(|f| f.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+fn split_paths(column: Option<&str>) -> Vec<std::path::PathBuf> {
+    column
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(std::path::PathBuf::from)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1606,6 +1635,22 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn stacks_keep_several_compose_files_in_order() {
+        let tmp = tempfile();
+        let store = Store::open(&tmp).unwrap();
+        let dir = std::path::Path::new("/opt/stacks/vinka");
+        let files = vec![dir.join("compose.yml"), dir.join("limits.yml")];
+        store
+            .add_stack("vinka", dir, "vinka", &files, None)
+            .unwrap();
+        store.add_stack("solo", dir, "solo", &[], None).unwrap();
+        assert_eq!(store.stack("vinka").unwrap().compose_files, files);
+        assert!(store.stack("solo").unwrap().compose_files.is_empty());
+        let bad = [std::path::PathBuf::from("/a\nb.yml")];
+        assert!(store.add_stack("malo", dir, "malo", &bad, None).is_err());
     }
 
     #[test]

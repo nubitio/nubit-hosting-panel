@@ -410,7 +410,16 @@ hostingctl stack secret set efact db_pass --generate
 hostingctl stack status efact                     # qué servicio tiene cambios sin aplicar
 hostingctl stack apply efact                      # plan (dry-run), confirma y recrea solo esos servicios
 hostingctl stack apply efact --all                # `up -d` de todo el proyecto: compose decide
+hostingctl stack compose efact -- pull -q web      # cualquier `docker compose`, con los secretos de OpenBao resueltos
 ```
+
+- Archivos de compose: `stack add` toma los que usaron sus contenedores (label `com.docker.compose.project.config_files`,
+  p. ej. `compose.yml` + `limits.yml`) si existen todos; si no, `compose.yml`/`docker-compose.yml` de la carpeta. Para
+  elegirlos, `--file` repetible, en el orden de `-f`. Un stack registrado con un solo archivo cuando corre con dos se ve
+  "sin aplicar" y un `apply` perdería lo del segundo (límites de memoria): bórralo con `stack delete` y vuelve a agregarlo.
+- Un script propio (un deploy por SSH) que llama a `docker compose` directo no resuelve las referencias `openbao:` del
+  `.env`: compose pasaría el texto de la referencia como valor. Que llame a `hostingctl stack compose <stack> -- …`.
+  Como acepta cualquier argumento (`config`, `exec`), las claves `ops` no pueden usarlo.
 
 En la TUI: pestaña `7 Stacks` → `Enter`. Tres vistas (`←→`/`Tab`): **Variables** (con qué servicio usa cada una; las que el yml pide y el `.env` no tiene aparecen al final para completarlas con `e`), **Secretos** y **Servicios** (al día o qué les falta). `A` muestra el plan y aplica.
 
