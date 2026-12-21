@@ -3777,7 +3777,7 @@ impl EnvDoc {
 /// Qué variables de estos archivos pasan a OpenBao: las que parecen secretos
 /// (o se incluyen a mano), con valor y sin referencia. Una variable con valores
 /// distintos en dos archivos no cabe en un solo campo: es un error.
-fn env_secrets_to_migrate(
+fn env_vars_to_migrate(
     docs: &[EnvDoc],
     include: &[String],
     exclude: &[String],
@@ -3836,12 +3836,14 @@ fn migrate_env(
     dry_run: bool,
 ) -> Result<()> {
     secrets::validate_path(path)?;
-    let data = env_secrets_to_migrate(&docs, include, exclude)?;
-    if data.is_empty() {
+    let data = env_vars_to_migrate(&docs, include, exclude)?;
+    // Solo nombres para mostrar: nada que venga de los valores.
+    let names: Vec<String> = data.keys().cloned().collect();
+    let count = names.len();
+    if count == 0 {
         bail!("no hay secretos que migrar (¿ya están en OpenBao?)");
     }
-    let names: Vec<&str> = data.keys().map(String::as_str).collect();
-    println!("{} variables a {path}: {}", data.len(), names.join(", "));
+    println!("{count} variables a {path}: {}", names.join(", "));
     for doc in &docs {
         println!("  {}", doc.path().display());
     }
@@ -3896,10 +3898,7 @@ fn migrate_env(
         // El historial guardaba los valores: OpenBao es ahora la única copia.
         purged += envfile::purge_history(doc.path())?;
     }
-    println!(
-        "✓ {} secretos en OpenBao ({path}); los archivos guardan solo referencias",
-        data.len()
-    );
+    println!("✓ {count} variables en OpenBao ({path}); los archivos guardan solo referencias");
     if purged > 0 {
         println!("  {purged} versiones anteriores borradas del historial (tenían los valores)");
     }
@@ -4256,17 +4255,17 @@ mod tests {
             ),
             app_doc("APP_SECRET=a\nDB_PASSWORD=b\n"),
         ];
-        let chosen = env_secrets_to_migrate(&docs, &["SITE".into()], &[]).unwrap();
+        let chosen = env_vars_to_migrate(&docs, &["SITE".into()], &[]).unwrap();
         assert_eq!(
             chosen.keys().collect::<Vec<_>>(),
             vec!["APP_SECRET", "DB_PASSWORD", "SITE"]
         );
-        let chosen = env_secrets_to_migrate(&docs, &[], &["DB_PASSWORD".into()]).unwrap();
+        let chosen = env_vars_to_migrate(&docs, &[], &["DB_PASSWORD".into()]).unwrap();
         assert_eq!(chosen.keys().collect::<Vec<_>>(), vec!["APP_SECRET"]);
-        assert!(env_secrets_to_migrate(&docs, &["NOPE".into()], &[]).is_err());
+        assert!(env_vars_to_migrate(&docs, &["NOPE".into()], &[]).is_err());
 
         let clash = vec![app_doc("APP_SECRET=a\n"), app_doc("APP_SECRET=b\n")];
-        let err = env_secrets_to_migrate(&clash, &[], &[])
+        let err = env_vars_to_migrate(&clash, &[], &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("APP_SECRET") && !err.contains("=a"));
