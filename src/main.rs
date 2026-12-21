@@ -3450,7 +3450,7 @@ fn current_binary(binary: Option<String>) -> Result<String> {
 fn print_offsite(off: &offsite::OffsiteConfig) {
     // Una referencia a OpenBao se muestra; un secreto guardado aquí, no.
     // Solo recibe si falta y si es referencia: el valor nunca llega a la salida.
-    let secret = |empty: bool, reference: bool, missing: &'static str| -> &'static str {
+    let stored_label = |empty: bool, reference: bool, missing: &'static str| -> &'static str {
         if empty {
             missing
         } else if reference {
@@ -3474,7 +3474,7 @@ fn print_offsite(off: &offsite::OffsiteConfig) {
         );
         println!(
             "secret key:     {}",
-            secret(
+            stored_label(
                 off.secret_access_key.is_empty(),
                 secrets::is_ref(&off.secret_access_key),
                 "(falta)"
@@ -3484,7 +3484,7 @@ fn print_offsite(off: &offsite::OffsiteConfig) {
     }
     println!(
         "contraseña:     {}",
-        secret(
+        stored_label(
             off.password.is_empty(),
             secrets::is_ref(&off.password),
             "(sin inicializar)"
