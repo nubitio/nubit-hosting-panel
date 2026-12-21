@@ -99,6 +99,9 @@ pub fn run(cfg: &Config, store: &Store) -> Result<Vec<Check>> {
         }
     }
 
+    if let Some(check) = openbao_check(cfg) {
+        checks.push(check);
+    }
     if let Some(check) = offsite_check(cfg) {
         checks.push(check);
     }
@@ -141,6 +144,40 @@ impl ContainerHost {
     fn is_container_host(&self) -> bool {
         self.docker || self.caddyfile || self.apps + self.db_servers + self.stacks > 0
     }
+}
+
+/// OpenBao: solo si el servidor está conectado o la configuración lo usa. Falla
+/// si algún secreto no se lee de OpenBao, aunque haya copia local: el doctor
+/// diario lo manda a SigNoz antes de que la copia envejezca.
+fn openbao_check(cfg: &Config) -> Option<Check> {
+    let refs: Vec<String> = cfg
+        .offsite
+        .iter()
+        .flat_map(|o| o.secret_fields())
+        .map(|(_, v)| v.clone())
+        .filter(|v| crate::secrets::is_ref(v))
+        .collect();
+    if cfg.openbao.is_none() && refs.is_empty() {
+        return None;
+    }
+    let name = "OpenBao";
+    let mut resolver = match crate::secrets::Resolver::for_config(cfg) {
+        Ok(r) => r,
+        Err(e) => return Some(Check::fail(name, format!("{e:#}"))),
+    };
+    for value in &refs {
+        if let Err(e) = resolver.resolve(value) {
+            return Some(Check::fail(name, format!("{e:#}")));
+        }
+    }
+    if let Some(warning) = resolver.warnings.first() {
+        return Some(Check::fail(name, warning.clone()));
+    }
+    let addr = cfg.openbao.as_ref().map(|b| b.addr.as_str()).unwrap_or("-");
+    Some(Check::ok(
+        name,
+        format!("{} secretos leídos de {addr}", refs.len()),
+    ))
 }
 
 /// Respaldo fuera del servidor: solo si hay un repositorio inicializado. Falla

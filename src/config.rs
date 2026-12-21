@@ -44,6 +44,10 @@ pub struct Config {
     /// Respaldo de carpetas fuera del servidor (rustic): `hostingctl backup`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offsite: Option<crate::offsite::OffsiteConfig>,
+    /// Conexión a OpenBao: `hostingctl secrets setup`. Los valores
+    /// `openbao:<ruta>#<campo>` de esta configuración se leen de ahí.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openbao: Option<crate::secrets::OpenBaoConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +107,7 @@ impl Config {
             deploy_keep_images: default_deploy_keep_images(),
             deploy_authorized_keys: default_deploy_authorized_keys(),
             offsite: None,
+            openbao: None,
         })
     }
 

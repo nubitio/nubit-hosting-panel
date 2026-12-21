@@ -151,6 +151,28 @@ fn default_keep_monthly() -> u32 {
 }
 
 impl OffsiteConfig {
+    /// Campos que pueden ser referencias a OpenBao, con su nombre.
+    pub fn secret_fields(&self) -> [(&'static str, &String); 3] {
+        [
+            ("access_key_id", &self.access_key_id),
+            ("secret_access_key", &self.secret_access_key),
+            ("password", &self.password),
+        ]
+    }
+
+    /// Copia con las referencias `openbao:` reemplazadas por los secretos. Solo
+    /// para usar en memoria: nunca se guarda en la configuración.
+    pub fn resolved<S: crate::secrets::Source>(
+        &self,
+        resolver: &mut crate::secrets::Resolver<S>,
+    ) -> Result<Self> {
+        let mut out = self.clone();
+        out.access_key_id = resolver.resolve(&self.access_key_id)?;
+        out.secret_access_key = resolver.resolve(&self.secret_access_key)?;
+        out.password = resolver.resolve(&self.password)?;
+        Ok(out)
+    }
+
     /// Dónde queda el repositorio, sin secretos.
     pub fn location(&self) -> String {
         match self.kind {
