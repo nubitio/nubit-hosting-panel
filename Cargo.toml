@@ -21,7 +21,7 @@ log = "0.4"
 mysql = "28"
 percent-encoding = "2"
 portable-pty = "0.8"
-rand = "0.9"
+rand = "0.10"
 ratatui = "0.30"
 rustic_backend = { version = "0.8", default-features = false, features = ["opendal"] }
 rustic_core = "0.14"
