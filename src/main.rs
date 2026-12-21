@@ -3453,7 +3453,7 @@ fn print_offsite(off: &offsite::OffsiteConfig) {
         if value.is_empty() {
             missing.to_string()
         } else if secrets::is_ref(value) {
-            format!("en OpenBao ({})", value.trim())
+            "en OpenBao (hostingctl secrets status)".to_string()
         } else {
             "guardada".to_string()
         }
@@ -3555,7 +3555,6 @@ fn run_secrets(cfg: &Config, command: SecretsSubcommand) -> Result<()> {
                 return Ok(());
             };
             println!("OpenBao:   {}", bao.addr);
-            println!("CA:        {}", bao.ca_cert.display());
             match secrets::Client::lenient(bao).whoami() {
                 Ok((policies, ttl)) => println!(
                     "identidad: AppRole, políticas {} (token por {} min)",
