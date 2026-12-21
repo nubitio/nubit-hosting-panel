@@ -3449,13 +3449,14 @@ fn current_binary(binary: Option<String>) -> Result<String> {
 
 fn print_offsite(off: &offsite::OffsiteConfig) {
     // Una referencia a OpenBao se muestra; un secreto guardado aquí, no.
-    let secret = |value: &str, missing: &str| {
-        if value.is_empty() {
-            missing.to_string()
-        } else if secrets::is_ref(value) {
-            "en OpenBao (hostingctl secrets status)".to_string()
+    // Solo recibe si falta y si es referencia: el valor nunca llega a la salida.
+    let secret = |empty: bool, reference: bool, missing: &'static str| -> &'static str {
+        if empty {
+            missing
+        } else if reference {
+            "en OpenBao (hostingctl secrets status)"
         } else {
-            "guardada".to_string()
+            "guardada"
         }
     };
     println!("almacenamiento: {}", off.location());
@@ -3473,13 +3474,21 @@ fn print_offsite(off: &offsite::OffsiteConfig) {
         );
         println!(
             "secret key:     {}",
-            secret(&off.secret_access_key, "(falta)")
+            secret(
+                off.secret_access_key.is_empty(),
+                secrets::is_ref(&off.secret_access_key),
+                "(falta)"
+            )
         );
         println!("path-style:     {}", off.path_style);
     }
     println!(
         "contraseña:     {}",
-        secret(&off.password, "(sin inicializar)")
+        secret(
+            off.password.is_empty(),
+            secrets::is_ref(&off.password),
+            "(sin inicializar)"
+        )
     );
     println!("carpetas:       {}", off.paths.join(", "));
     println!("excluir:        {}", off.excludes.join(", "));
