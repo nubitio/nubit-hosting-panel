@@ -631,7 +631,8 @@ hostingctl backup storage test && hostingctl backup init && hostingctl backup ru
 
 OpenBao es la única fuente de verdad de los secretos de máquina (POL-002). Un valor de `config.toml` puede ser una
 referencia `openbao:<ruta>#<campo>` en vez del secreto, p. ej. `openbao:servers/innves/backup#secret_access_key`;
-la ruta es relativa al montaje KV v2 `kv`. Hoy lo usan las claves y la contraseña del respaldo fuera del servidor.
+la ruta es relativa al montaje KV v2 `kv`. Lo usan las claves y la contraseña del respaldo fuera del servidor y las
+variables de las apps y los stacks.
 
 - **Identidad del servidor**: AppRole, con un rol y una política por servidor que solo lee `kv/data/servers/<servidor>/*`,
   atados a la IP del servidor. El role-id y el secret-id quedan en `/etc/hostingctl/openbao/` (0600, carpeta 0700) y
@@ -653,6 +654,30 @@ printf '%s\n' "$TOKEN" | hostingctl secrets migrate-backup --path servers/<servi
 
 hostingctl secrets status   # conexión, identidad y cada referencia (sin valores)
 ```
+
+### Variables de apps y stacks
+
+En los archivos de variables de una app (`<cliente>/<app>.env` y los de sus roles) y en el `.env` de un stack, una
+variable puede valer `openbao:<ruta>#<campo>`. Al desplegar (`deploy`, `env apply`) o aplicar un stack, hostingctl lee el
+secreto con la identidad del servidor y lo pasa solo por el entorno del proceso `docker`: `docker run` recibe `-e CLAVE`
+sin valor y compose prefiere el entorno al `.env`. El secreto no se escribe en ningún archivo ni aparece en los
+argumentos. Si OpenBao rechaza la lectura, no se detiene ni reemplaza ningún contenedor.
+
+- `env status` y `stack status` no comparan las variables que son referencias: tras cambiar un secreto en OpenBao,
+  aplica con `env apply` o `stack apply`.
+- Docker guarda el entorno en la configuración del contenedor: root lo sigue viendo con `docker inspect`.
+
+```sh
+# Qué variables pasarían (nombres, sin valores): las que parecen secretos, con valor y sin referencia
+hostingctl secrets migrate-env --app nubit/inbox --path servers/inbox/apps/nubit/inbox --dry-run
+# --include CLAVE,... suma las que no parecen secretos; --exclude CLAVE,... deja las que sí (p. ej. llaves públicas)
+printf '%s\n' "$TOKEN" | hostingctl secrets migrate-env --app nubit/inbox --path servers/inbox/apps/nubit/inbox --token-stdin
+printf '%s\n' "$TOKEN" | hostingctl secrets migrate-env --stack efact --path servers/efact/stacks/efact --token-stdin
+```
+
+`migrate-env` toma el archivo de la app y los de sus roles: una variable que se repite debe tener el mismo valor en todos
+(queda un solo campo). Escribe con el token de un solo uso, comprueba que el servidor lea cada valor igual, recién
+entonces cambia los archivos a referencias y borra su historial, que guardaba los valores. Los contenedores no se tocan.
 
 ## Limpieza de imágenes
 

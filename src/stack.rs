@@ -586,7 +586,10 @@ pub fn compose_file(stack: &Stack) -> Result<PathBuf> {
         })
 }
 
-fn compose(stack: &Stack) -> Result<Command> {
+/// `docker compose` del stack. Con `interpolate`, las variables del `.env` que
+/// son referencias a OpenBao van resueltas en el entorno del proceso: compose
+/// prefiere el entorno al `.env`, así el secreto nunca se escribe a disco.
+fn compose(stack: &Stack, interpolate: bool) -> Result<Command> {
     let mut cmd = Command::new("docker");
     cmd.current_dir(&stack.dir)
         .arg("compose")
@@ -598,13 +601,19 @@ fn compose(stack: &Stack) -> Result<Command> {
         .arg(compose_file(stack)?);
     let env = env_path(stack);
     if env.exists() {
+        if interpolate {
+            let vars = load_env(&env)?.vars();
+            let secrets = crate::secrets::resolve_env(&vars)
+                .wrap_err("no se pudieron leer los secretos del stack en OpenBao")?;
+            cmd.envs(secrets);
+        }
         cmd.arg("--env-file").arg(env);
     }
     Ok(cmd)
 }
 
 fn compose_output(stack: &Stack, args: &[&str]) -> Result<(String, String)> {
-    let out = compose(stack)?
+    let out = compose(stack, !args.contains(&"--no-interpolate"))?
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -1016,7 +1025,7 @@ pub fn plan(stack: &Stack, services: &[String], all: bool) -> Result<Vec<String>
 
 /// Corre `up` con la salida en la terminal.
 pub fn apply(stack: &Stack, services: &[String], all: bool) -> Result<()> {
-    let status = compose(stack)?
+    let status = compose(stack, true)?
         .args(up_args(services, all))
         .status()
         .wrap_err("no se pudo ejecutar docker compose")?;

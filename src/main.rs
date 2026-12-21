@@ -517,6 +517,31 @@ enum SecretsSubcommand {
         #[arg(long)]
         token_stdin: bool,
     },
+    /// Pasar a OpenBao los secretos de una app (su archivo y los de sus roles) o de
+    /// un stack, y dejar referencias en su lugar
+    MigrateEnv {
+        /// `cliente/app`
+        #[arg(long, conflicts_with = "stack", required_unless_present = "stack")]
+        app: Option<String>,
+        /// Nombre del stack (su `.env`)
+        #[arg(long)]
+        stack: Option<String>,
+        /// Ruta en OpenBao, p. ej. servers/inbox/apps/nubit/inbox; no debe existir
+        #[arg(long)]
+        path: String,
+        /// Leer de stdin un token de un solo uso con permiso de escritura en esa ruta
+        #[arg(long)]
+        token_stdin: bool,
+        /// Variables que también se pasan aunque su nombre no parezca secreto
+        #[arg(long, value_delimiter = ',')]
+        include: Vec<String>,
+        /// Variables que se quedan en el archivo aunque su nombre parezca secreto
+        #[arg(long, value_delimiter = ',')]
+        exclude: Vec<String>,
+        /// Solo mostrar qué variables pasarían (nombres, sin valores)
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Args)]
@@ -1194,6 +1219,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = Config::load_or_create()?;
     let store = Store::open(&cfg.db_path())?;
+    secrets::install(&cfg);
     run_command(&cfg, &store, cli.command)
 }
 
@@ -2073,7 +2099,7 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
         },
         Command::Env(cmd) => run_env(cfg, store, cmd.command)?,
         Command::Backup(cmd) => run_backup(cfg, cmd.command)?,
-        Command::Secrets(cmd) => run_secrets(cfg, cmd.command)?,
+        Command::Secrets(cmd) => run_secrets(cfg, store, cmd.command)?,
         Command::Stack(cmd) => run_stack(store, cmd.command)?,
         Command::DeploySsh { key } => deploy::serve_ssh(cfg, store, &key)?,
         Command::OpsSsh { key } => serve_ops_ssh(cfg, store, &key)?,
@@ -3514,7 +3540,7 @@ fn print_offsite(off: &offsite::OffsiteConfig) {
     );
 }
 
-fn run_secrets(cfg: &Config, command: SecretsSubcommand) -> Result<()> {
+fn run_secrets(cfg: &Config, store: &Store, command: SecretsSubcommand) -> Result<()> {
     match command {
         SecretsSubcommand::Setup {
             addr,
@@ -3667,7 +3693,216 @@ fn run_secrets(cfg: &Config, command: SecretsSubcommand) -> Result<()> {
             );
             println!("  comprueba: hostingctl backup storage test");
         }
+        SecretsSubcommand::MigrateEnv {
+            app,
+            stack,
+            path,
+            token_stdin,
+            include,
+            exclude,
+            dry_run,
+        } => {
+            let docs = match (&app, &stack) {
+                (Some(app), _) => {
+                    let (client, slug) = app
+                        .split_once('/')
+                        .ok_or_else(|| eyre!("--app es cliente/app"))?;
+                    let app = find_app(store, client, slug)?;
+                    envfile::targets(cfg, store, &app)?
+                        .into_iter()
+                        .filter(|t| t.path.exists())
+                        .map(|t| EnvDoc::load_app(t.path))
+                        .collect::<Result<Vec<_>>>()?
+                }
+                (None, Some(name)) => {
+                    vec![EnvDoc::load_stack(stack::env_path(&store.stack(name)?))?]
+                }
+                (None, None) => unreachable!("clap exige --app o --stack"),
+            };
+            migrate_env(cfg, docs, &path, token_stdin, &include, &exclude, dry_run)?;
+        }
     }
+    Ok(())
+}
+
+/// Un archivo de variables: el de una app (formato `docker --env-file`) o el
+/// `.env` de un stack (formato compose).
+enum EnvDoc {
+    App(PathBuf, envfile::EnvFile),
+    Stack(PathBuf, stack::DotEnv),
+}
+
+impl EnvDoc {
+    fn load_app(path: PathBuf) -> Result<Self> {
+        let file = envfile::load(&path)?;
+        Ok(Self::App(path, file))
+    }
+
+    fn load_stack(path: PathBuf) -> Result<Self> {
+        if !path.exists() {
+            bail!("el stack no tiene .env: {}", path.display());
+        }
+        let env = stack::load_env(&path)?;
+        Ok(Self::Stack(path, env))
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::App(p, _) | Self::Stack(p, _) => p,
+        }
+    }
+
+    fn vars(&self) -> Vec<(String, String)> {
+        match self {
+            Self::App(_, f) => f.vars(),
+            Self::Stack(_, e) => e.vars(),
+        }
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        match self {
+            Self::App(_, f) => f.set(key, value),
+            Self::Stack(_, e) => e.set(key, value),
+        }
+    }
+
+    fn save(&self) -> Result<()> {
+        match self {
+            Self::App(p, f) => envfile::save(p, f).map(|_| ()),
+            Self::Stack(p, e) => stack::save_env(p, e).map(|_| ()),
+        }
+    }
+}
+
+/// Qué variables de estos archivos pasan a OpenBao: las que parecen secretos
+/// (o se incluyen a mano), con valor y sin referencia. Una variable con valores
+/// distintos en dos archivos no cabe en un solo campo: es un error.
+fn env_vars_to_migrate(
+    docs: &[EnvDoc],
+    include: &[String],
+    exclude: &[String],
+) -> Result<secrets::Secret> {
+    let mut chosen = secrets::Secret::new();
+    let mut conflicts = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for doc in docs {
+        for (key, value) in doc.vars() {
+            seen.insert(key.clone());
+            let wanted = include.contains(&key) || envfile::is_secret(&key, &value);
+            if !wanted || exclude.contains(&key) || value.is_empty() || secrets::is_ref(&value) {
+                continue;
+            }
+            match chosen.get(&key) {
+                Some(prev) if *prev != value => {
+                    conflicts.insert(key);
+                }
+                _ => {
+                    chosen.insert(key, value);
+                }
+            }
+        }
+    }
+    let unknown: Vec<&String> = include
+        .iter()
+        .chain(exclude)
+        .filter(|k| !seen.contains(*k))
+        .collect();
+    if !unknown.is_empty() {
+        bail!(
+            "no están en los archivos: {}",
+            unknown
+                .iter()
+                .map(|k| k.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !conflicts.is_empty() {
+        bail!(
+            "tienen valores distintos entre archivos (unifícalos o usa --exclude): {}",
+            conflicts.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(chosen)
+}
+
+fn migrate_env(
+    cfg: &Config,
+    mut docs: Vec<EnvDoc>,
+    path: &str,
+    token_stdin: bool,
+    include: &[String],
+    exclude: &[String],
+    dry_run: bool,
+) -> Result<()> {
+    secrets::validate_path(path)?;
+    let data = env_vars_to_migrate(&docs, include, exclude)?;
+    // Solo nombres para mostrar: nada que venga de los valores.
+    let names: Vec<String> = data.keys().cloned().collect();
+    let count = names.len();
+    if count == 0 {
+        bail!("no hay secretos que migrar (¿ya están en OpenBao?)");
+    }
+    println!("{count} variables a {path}: {}", names.join(", "));
+    for doc in &docs {
+        println!("  {}", doc.path().display());
+    }
+    if dry_run {
+        return Ok(());
+    }
+    let bao = cfg
+        .openbao
+        .clone()
+        .ok_or_else(|| eyre!("primero conecta el servidor: hostingctl secrets setup"))?;
+    if !token_stdin {
+        bail!("falta --token-stdin: un token de un solo uso con escritura en {path}");
+    }
+    let token = read_stdin_line("token")?;
+    let mut writer = secrets::Client::with_token(&bao, &token)?;
+    writer
+        .write(path, &data, true)
+        .map_err(|e| eyre!("no se escribió en {path}: {e}"))?;
+    if let Err(e) = writer.revoke_self() {
+        eprintln!("aviso: no se revocó el token de un solo uso: {e}");
+    }
+
+    // Lo que cuenta es que el servidor, con su propia identidad, lo lea igual.
+    let mut resolver = secrets::Resolver::for_config(cfg)?;
+    for (key, value) in &data {
+        let r = secrets::SecretRef::new(path, key)?;
+        let (read, origin) = resolver.resolve_ref(&r).wrap_err_with(|| {
+            format!(
+                "{path} quedó escrito pero este servidor no puede leerlo; los archivos no cambiaron"
+            )
+        })?;
+        if origin != secrets::Origin::OpenBao || &read != value {
+            bail!("{path}#{key} no coincide al leerlo de vuelta; los archivos no cambiaron");
+        }
+    }
+
+    let mut purged = 0;
+    for doc in &mut docs {
+        let keys: Vec<String> = doc
+            .vars()
+            .into_iter()
+            .filter(|(k, v)| data.get(k) == Some(v))
+            .map(|(k, _)| k)
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        for key in &keys {
+            doc.set(key, &secrets::SecretRef::new(path, key)?.to_value())?;
+        }
+        doc.save()?;
+        // El historial guardaba los valores: OpenBao es ahora la única copia.
+        purged += envfile::purge_history(doc.path())?;
+    }
+    println!("✓ {count} variables en OpenBao ({path}); los archivos guardan solo referencias");
+    if purged > 0 {
+        println!("  {purged} versiones anteriores borradas del historial (tenían los valores)");
+    }
+    println!("  los contenedores no cambian; el próximo deploy lee los secretos de OpenBao");
     Ok(())
 }
 
@@ -4004,6 +4239,37 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+
+    fn app_doc(text: &str) -> EnvDoc {
+        EnvDoc::App(
+            PathBuf::from("/x.env"),
+            envfile::EnvFile::parse(text).unwrap(),
+        )
+    }
+
+    #[test]
+    fn migrate_env_picks_secrets_and_refuses_conflicts() {
+        let docs = vec![
+            app_doc(
+                "APP_ENV=prod\nAPP_SECRET=a\nEMPTY_TOKEN=\nDONE_KEY=openbao:p/q#DONE_KEY\nSITE=x\n",
+            ),
+            app_doc("APP_SECRET=a\nDB_PASSWORD=b\n"),
+        ];
+        let chosen = env_vars_to_migrate(&docs, &["SITE".into()], &[]).unwrap();
+        assert_eq!(
+            chosen.keys().collect::<Vec<_>>(),
+            vec!["APP_SECRET", "DB_PASSWORD", "SITE"]
+        );
+        let chosen = env_vars_to_migrate(&docs, &[], &["DB_PASSWORD".into()]).unwrap();
+        assert_eq!(chosen.keys().collect::<Vec<_>>(), vec!["APP_SECRET"]);
+        assert!(env_vars_to_migrate(&docs, &["NOPE".into()], &[]).is_err());
+
+        let clash = vec![app_doc("APP_SECRET=a\n"), app_doc("APP_SECRET=b\n")];
+        let err = env_vars_to_migrate(&clash, &[], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("APP_SECRET") && !err.contains("=a"));
+    }
 
     fn ops(line: &str) -> bool {
         let cli = Cli::try_parse_from(std::iter::once("hostingctl").chain(line.split_whitespace()))
