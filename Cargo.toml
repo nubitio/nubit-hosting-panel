@@ -15,6 +15,7 @@ crossterm = "0.29"
 dirs = "6"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 flate2 = "1"
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 jiff = "0.2"
 log = "0.4"
 mysql = "28"
@@ -36,3 +37,7 @@ ureq = { version = "3", features = ["json"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 vt100 = "0.15"
+
+[dev-dependencies]
+aws-lc-rs = "1"
+base64 = "0.22"

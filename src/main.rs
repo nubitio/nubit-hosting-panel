@@ -1,6 +1,7 @@
 mod agent;
 mod backup;
 mod caddy;
+mod ci_deploy;
 mod config;
 mod db;
 mod deploy;
@@ -12,6 +13,7 @@ mod export;
 mod images;
 mod mssql;
 mod offsite;
+mod oidc;
 mod schedule;
 mod secrets;
 mod ssh;
@@ -814,6 +816,41 @@ enum DeploySubcommand {
     },
     KeyList,
     KeyDelete {
+        name: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Dejar que un repo de GitHub despliegue una app (o corra un script) por OIDC
+    #[command(
+        after_help = "Ejemplos:\n  hostingctl deploy oidc-add vinka --repo nubitio/vinka --repo-id 123456 --app nubit/vinka\n  hostingctl deploy oidc-add dimexa --repo nubitio/dimexa --repo-id 654321 --hook /usr/local/bin/dimexa-deploy --workflow nubitio/dimexa/.github/workflows/deploy.yml@refs/heads/main\n\nEl id del repo: gh api repos/<dueño>/<repo> --jq .id"
+    )]
+    OidcAdd {
+        /// Nombre del permiso (para los scripts, el que pide el workflow)
+        name: String,
+        /// Repositorio `dueño/repo`
+        #[arg(long)]
+        repo: String,
+        /// Id numérico del repositorio
+        #[arg(long)]
+        repo_id: u64,
+        /// App `cliente/app` que puede desplegar
+        #[arg(long, required_unless_present = "hook", conflicts_with = "hook")]
+        app: Option<String>,
+        /// Script del servidor que recibe `deploy <commit> <actor>` y el token del registro por stdin
+        #[arg(long)]
+        hook: Option<PathBuf>,
+        /// Rama o tag exigido (claim `ref`)
+        #[arg(long = "ref", default_value = "refs/heads/main")]
+        git_ref: String,
+        /// Entorno de GitHub exigido; vacío acepta cualquiera
+        #[arg(long, default_value = "production")]
+        environment: String,
+        /// Workflow exigido (claim `job_workflow_ref`)
+        #[arg(long, default_value = oidc::DEFAULT_WORKFLOW)]
+        workflow: String,
+    },
+    OidcList,
+    OidcDelete {
         name: String,
         #[arg(long)]
         yes: bool,
@@ -2269,7 +2306,7 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
             } => {
                 let app = find_app(store, &client, &slug)?;
                 let opts = deploy::Options {
-                    actor: local_actor(),
+                    actor: ci_deploy::actor_from_env().unwrap_or_else(local_actor),
                     registry: deploy::read_registry_auth(registry_user, token_stdin)?,
                     skip_tasks,
                 };
@@ -2402,6 +2439,80 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                 store.delete_deploy_key(&name)?;
                 deploy::sync_authorized_keys(cfg, store)?;
                 println!("clave {} eliminada", name);
+            }
+            DeploySubcommand::OidcAdd {
+                name,
+                repo,
+                repo_id,
+                app,
+                hook,
+                git_ref,
+                environment,
+                workflow,
+            } => {
+                let repo = repo.trim().to_string();
+                if repo.split('/').count() != 2 || repo.contains(char::is_whitespace) {
+                    color_eyre::eyre::bail!("usa dueño/repo: {repo}");
+                }
+                if !git_ref.starts_with("refs/") {
+                    color_eyre::eyre::bail!("--ref debe ser completo, p. ej. refs/heads/main");
+                }
+                if !workflow.contains(".github/workflows/") || !workflow.contains("@refs/") {
+                    color_eyre::eyre::bail!(
+                        "--workflow debe ser <dueño>/<repo>/.github/workflows/<archivo>@refs/..."
+                    );
+                }
+                let target = match (app, hook) {
+                    (Some(reference), None) => {
+                        let (client, slug) = reference.split_once('/').ok_or_else(|| {
+                            color_eyre::eyre::eyre!("usa cliente/app: {reference}")
+                        })?;
+                        store::OidcTarget::App {
+                            app_id: find_app(store, client, slug)?.id,
+                            label: reference.clone(),
+                        }
+                    }
+                    (None, Some(path)) => {
+                        let path = std::fs::canonicalize(&path)
+                            .map_err(|e| color_eyre::eyre::eyre!("{}: {e}", path.display()))?;
+                        store::OidcTarget::Hook(path)
+                    }
+                    _ => color_eyre::eyre::bail!("usa --app o --hook"),
+                };
+                let environment = Some(environment.trim().to_string()).filter(|e| !e.is_empty());
+                store.put_oidc_grant(&store::OidcGrant {
+                    name: name.clone(),
+                    repository: repo.clone(),
+                    repository_id: repo_id.to_string(),
+                    git_ref,
+                    environment,
+                    workflow,
+                    target,
+                })?;
+                println!("{repo} puede desplegar con el permiso {name}");
+            }
+            DeploySubcommand::OidcList => {
+                for g in store.list_oidc_grants()? {
+                    let target = match &g.target {
+                        store::OidcTarget::App { label, .. } => label.clone(),
+                        store::OidcTarget::Hook(path) => format!("script {}", path.display()),
+                    };
+                    println!(
+                        "{}\t{}\t{} (id {})\t{}\t{}\t{}",
+                        g.name,
+                        target,
+                        g.repository,
+                        g.repository_id,
+                        g.git_ref,
+                        g.environment.as_deref().unwrap_or("(cualquier entorno)"),
+                        g.workflow
+                    );
+                }
+            }
+            DeploySubcommand::OidcDelete { name, yes } => {
+                require_yes(yes, "deploy oidc-delete")?;
+                store.delete_oidc_grant(&name)?;
+                println!("permiso {name} eliminado");
             }
         },
         Command::Wp(cmd) => match cmd.command {
@@ -4373,6 +4484,9 @@ mod tests {
             "stack env get efact MYSQL_PASSWORD",
             "stack secret get efact db_pass",
             "stack compose efact config",
+            "deploy oidc-list",
+            "deploy oidc-add x --repo a/b --repo-id 1 --app nubit/web",
+            "deploy oidc-delete x --yes",
             "stack compose efact -- exec database env",
             "app logs nubit vinka",
             "app shell nubit vinka",

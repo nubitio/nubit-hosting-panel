@@ -404,6 +404,29 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE deploy_keys ADD COLUMN scope TEXT NOT NULL DEFAULT 'deploy';
     "#,
+    // v14 — deploys desde GitHub Actions por OIDC: qué repo, rama, entorno y
+    // workflow pueden desplegar qué app (o correr qué script), y los `jti` ya
+    // usados, para que un token no sirva dos veces
+    r#"
+    CREATE TABLE IF NOT EXISTS deploy_oidc_grants (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        repository TEXT NOT NULL,
+        repository_id TEXT NOT NULL,
+        git_ref TEXT NOT NULL,
+        environment TEXT,
+        workflow TEXT NOT NULL,
+        app_id TEXT REFERENCES apps(id) ON DELETE CASCADE,
+        hook TEXT,
+        created_at TEXT NOT NULL,
+        CHECK ((app_id IS NULL) <> (hook IS NULL))
+    );
+
+    CREATE TABLE IF NOT EXISTS deploy_oidc_jti (
+        jti TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+    );
+    "#,
 ];
 
 impl Store {
@@ -1607,6 +1630,123 @@ fn split_paths(column: Option<&str>) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
+/// Permiso de un workflow de GitHub para desplegar por OIDC (`deploy oidc-add`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcGrant {
+    pub name: String,
+    /// `dueño/repo`, como el claim `repository`.
+    pub repository: String,
+    /// Id numérico del repo (claim `repository_id`): un repo borrado y vuelto a
+    /// crear con el mismo nombre no hereda el permiso.
+    pub repository_id: String,
+    /// Claim `ref`, p. ej. `refs/heads/main`.
+    pub git_ref: String,
+    /// Entorno de GitHub exigido (claim `environment`); `None` acepta cualquiera.
+    pub environment: Option<String>,
+    /// Claim `job_workflow_ref`: el workflow que corre el job.
+    pub workflow: String,
+    pub target: OidcTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OidcTarget {
+    /// App de hostingctl, como `cliente/app`, con su id.
+    App { app_id: String, label: String },
+    /// Script del servidor que recibe `deploy <commit> <actor>`.
+    Hook(std::path::PathBuf),
+}
+
+impl Store {
+    pub fn put_oidc_grant(&self, grant: &OidcGrant) -> Result<()> {
+        validate_slug(&grant.name)?;
+        let (app_id, hook) = match &grant.target {
+            OidcTarget::App { app_id, .. } => (Some(app_id.clone()), None),
+            OidcTarget::Hook(path) => (None, Some(path.to_string_lossy().into_owned())),
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM deploy_oidc_grants WHERE name = ?1",
+            [&grant.name],
+        )?;
+        tx.execute(
+            "INSERT INTO deploy_oidc_grants
+               (id, name, repository, repository_id, git_ref, environment, workflow, app_id, hook, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                Uuid::new_v4().to_string(),
+                grant.name,
+                grant.repository,
+                grant.repository_id,
+                grant.git_ref,
+                grant.environment,
+                grant.workflow,
+                app_id,
+                hook,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_oidc_grants(&self) -> Result<Vec<OidcGrant>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT g.name, g.repository, g.repository_id, g.git_ref, g.environment, g.workflow,
+                    g.app_id, c.slug || '/' || a.slug, g.hook
+               FROM deploy_oidc_grants g
+               LEFT JOIN apps a ON a.id = g.app_id
+               LEFT JOIN clients c ON c.id = a.client_id
+              ORDER BY g.name",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let app_id: Option<String> = r.get(6)?;
+            let label: Option<String> = r.get(7)?;
+            let hook: Option<String> = r.get(8)?;
+            let target = match (app_id, hook) {
+                (Some(app_id), _) => OidcTarget::App {
+                    app_id,
+                    label: label.unwrap_or_default(),
+                },
+                (None, hook) => {
+                    OidcTarget::Hook(std::path::PathBuf::from(hook.unwrap_or_default()))
+                }
+            };
+            Ok(OidcGrant {
+                name: r.get(0)?,
+                repository: r.get(1)?,
+                repository_id: r.get(2)?,
+                git_ref: r.get(3)?,
+                environment: r.get(4)?,
+                workflow: r.get(5)?,
+                target,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn delete_oidc_grant(&self, name: &str) -> Result<()> {
+        let n = self
+            .conn
+            .execute("DELETE FROM deploy_oidc_grants WHERE name = ?1", [name])?;
+        if n == 0 {
+            bail!("no existe el permiso OIDC `{name}`");
+        }
+        Ok(())
+    }
+
+    /// Registra el `jti` de un token. Falso si ya se había usado: el token no
+    /// vale una segunda vez aunque siga vigente.
+    pub fn claim_oidc_jti(&self, jti: &str, expires_at: i64, now: i64) -> Result<bool> {
+        self.conn
+            .execute("DELETE FROM deploy_oidc_jti WHERE expires_at < ?1", [now])?;
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO deploy_oidc_jti (jti, expires_at) VALUES (?1, ?2)",
+            params![jti, expires_at],
+        )?;
+        Ok(inserted == 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1837,6 +1977,56 @@ mod tests {
             keys.iter().find(|k| k.name == "claude").unwrap().scope,
             "ops"
         );
+    }
+
+    #[test]
+    fn oidc_grants_round_trip_and_die_with_their_app() {
+        let path = tempfile();
+        let store = Store::open(&path).unwrap();
+        store.add_client("nubit", "Nubit", None).unwrap();
+        let web = store
+            .add_app("nubit", "web", "web.example.com", "web:80")
+            .unwrap();
+        let grant = OidcGrant {
+            name: "web".into(),
+            repository: "nubitio/web".into(),
+            repository_id: "1".into(),
+            git_ref: "refs/heads/main".into(),
+            environment: Some("production".into()),
+            workflow: "nubitio/.github/.github/workflows/d.yml@refs/heads/main".into(),
+            target: OidcTarget::App {
+                app_id: web.id.clone(),
+                label: "nubit/web".into(),
+            },
+        };
+        store.put_oidc_grant(&grant).unwrap();
+        let hook = OidcGrant {
+            name: "dimexa".into(),
+            environment: None,
+            target: OidcTarget::Hook("/usr/local/bin/dimexa-deploy".into()),
+            ..grant.clone()
+        };
+        store.put_oidc_grant(&hook).unwrap();
+        assert_eq!(store.list_oidc_grants().unwrap(), vec![hook.clone(), grant]);
+
+        store.delete_app(&web.id).unwrap();
+        assert_eq!(store.list_oidc_grants().unwrap(), vec![hook]);
+        store.delete_oidc_grant("dimexa").unwrap();
+        assert!(store.delete_oidc_grant("dimexa").is_err());
+    }
+
+    #[test]
+    fn an_oidc_token_id_is_accepted_once_until_it_expires() {
+        let store = Store::open(&tempfile()).unwrap();
+        assert!(store.claim_oidc_jti("a", 100, 50).unwrap());
+        assert!(!store.claim_oidc_jti("a", 100, 60).unwrap());
+        // Vencido, se purga; GitHub no repite jti, pero no crece sin fin.
+        assert!(store.claim_oidc_jti("b", 300, 200).unwrap());
+        let left: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM deploy_oidc_jti", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 1);
     }
 
     #[test]
