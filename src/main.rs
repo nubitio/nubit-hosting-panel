@@ -14,6 +14,7 @@ mod images;
 mod mssql;
 mod offsite;
 mod oidc;
+mod portal;
 mod schedule;
 mod secrets;
 mod ssh;
@@ -936,6 +937,27 @@ enum AppSubcommand {
         client: Option<String>,
         app: Option<String>,
     },
+    /// Dejar que el portal de nubit-control vea y opere una app
+    PortalAllow {
+        client: String,
+        app: String,
+        /// Variables que el portal puede ver y cambiar, separadas por comas
+        #[arg(long = "env", value_delimiter = ',')]
+        env_keys: Vec<String>,
+    },
+    PortalRevoke {
+        client: String,
+        app: String,
+    },
+    PortalList,
+    /// Lo que el agente ejecuta para una acción del portal
+    #[command(hide = true)]
+    PortalRun {
+        client: String,
+        app: String,
+        /// restart, rollback o env (los cambios llegan en JSON por stdin)
+        action: String,
+    },
     AliasDelete {
         domain: String,
         #[arg(long)]
@@ -1457,6 +1479,71 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                 let alias = find_alias_by_domain(store, &domain)?;
                 store.delete_domain_alias(&alias.id)?;
                 println!("alias eliminado: {}", domain);
+            }
+            AppSubcommand::PortalAllow {
+                client,
+                app,
+                env_keys,
+            } => {
+                let target = find_app(store, &client, &app)?;
+                if store.deploy_target(&target.id)?.is_none() {
+                    color_eyre::eyre::bail!(
+                        "{client}/{app} no tiene deploy configurado (hostingctl deploy setup)"
+                    );
+                }
+                for key in &env_keys {
+                    envfile::validate_key(key)?;
+                }
+                store.put_portal_grant(&target.id, &env_keys)?;
+                println!(
+                    "portal habilitado para {client}/{app}; variables: {}",
+                    if env_keys.is_empty() {
+                        "ninguna".to_string()
+                    } else {
+                        env_keys.join(", ")
+                    }
+                );
+            }
+            AppSubcommand::PortalRevoke { client, app } => {
+                let target = find_app(store, &client, &app)?;
+                if store.delete_portal_grant(&target.id)? {
+                    println!("portal deshabilitado para {client}/{app}");
+                } else {
+                    println!("{client}/{app} no estaba habilitada");
+                }
+            }
+            AppSubcommand::PortalList => {
+                for app in store.list_apps()? {
+                    if let Some(keys) = store.portal_grant(&app.id)? {
+                        println!("{}/{}\t{}", app.client_slug, app.slug, keys.join(","));
+                    }
+                }
+            }
+            AppSubcommand::PortalRun {
+                client,
+                app,
+                action,
+            } => {
+                let reference = format!("{client}/{app}");
+                let (target, _) = portal::allowed(store, &reference)?;
+                let actor = ci_deploy::actor_from_env().unwrap_or_else(local_actor);
+                let options = |skip_tasks| deploy::Options {
+                    actor: actor.clone(),
+                    registry: None,
+                    skip_tasks,
+                };
+                match action.as_str() {
+                    "restart" => deploy::redeploy(cfg, store, &target.id, &options(false))?,
+                    // Sin tareas: las migraciones de la versión anterior no deben
+                    // correr sobre una base ya migrada.
+                    "rollback" => deploy::rollback(cfg, store, &target.id, &options(true))?,
+                    "env" => {
+                        let changes: portal::EnvChanges =
+                            serde_json::from_reader(std::io::stdin().lock())?;
+                        portal::apply_env(cfg, store, &reference, &changes, &options(false))?;
+                    }
+                    other => color_eyre::eyre::bail!("acción desconocida: {other}"),
+                }
             }
             AppSubcommand::Logs {
                 client,

@@ -518,6 +518,22 @@ Esto escribe `/etc/hostingctl/agent.env` (0600) con `NUBIT_CONTROL_URL`, `NUBIT_
 defecto, pausa tras un error) y `NUBIT_CONTROL_ALLOW_HTTP=1` (solo pruebas; sin ella se exige HTTPS salvo en loopback).
 `hostingctl agent uninstall` detiene y quita el servicio y conserva el archivo del token.
 
+### Apps en el portal de nubit-control
+
+El cliente puede ver y operar su app desde el portal (estado, historial, logs, reiniciar, volver a la versión
+anterior y cambiar variables). Decide el servidor: sin este permiso el agente rechaza todo, y solo las variables
+listadas se ven o se cambian. Los secretos se pueden reemplazar, nunca leer. Un valor nuevo se guarda en el
+archivo de la app (0600); si antes era una referencia a OpenBao, deja de serlo.
+
+```bash
+hostingctl app portal-allow compuexpress compuexpress --env MONITOR_MARKUP_PEN,CULQI_SECRET_KEY
+hostingctl app portal-list
+hostingctl app portal-revoke compuexpress compuexpress
+```
+
+No incluyas `DATABASE_URL`, `S3_*` ni nada que apunte a la infraestructura. Si el despliegue con las variables
+nuevas no arranca, se restauran las anteriores y la app sigue sirviendo.
+
 ## Export/import metadata
 
 Exporta clientes, apps, DB servers metadata y grants. No exporta passwords.
