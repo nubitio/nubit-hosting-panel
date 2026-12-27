@@ -107,6 +107,29 @@ impl Started {
     }
 }
 
+/// Corre `hostingctl <args>` en segundo plano, como un deploy: para las acciones
+/// del portal, que Control pide sin token de GitHub (`crate::portal`).
+pub fn start_local(
+    exe: &Path,
+    args: Vec<String>,
+    stdin: Option<String>,
+    actor: String,
+    what: String,
+) -> Result<Started> {
+    let job = Job {
+        program: exe.to_path_buf(),
+        args,
+        stdin,
+        what,
+    };
+    let running = spawn(&job, &actor)?;
+    Ok(Started {
+        what: job.what,
+        actor,
+        running,
+    })
+}
+
 /// Verifica el token y el permiso, y arranca el deploy. Un error es un pedido
 /// rechazado: no se ejecutó nada.
 pub fn start(
@@ -324,11 +347,12 @@ fn spawn(job: &Job, actor: &str) -> Result<Running> {
     Ok(Running { log, exit: exit_rx })
 }
 
-/// Si el proceso es un deploy pedido por GitHub Actions, quién lo pidió.
+/// Si el proceso es un deploy pedido por GitHub Actions o por el portal, quién
+/// lo pidió.
 pub fn actor_from_env() -> Option<String> {
     std::env::var(ACTOR_ENV)
         .ok()
-        .filter(|a| a.starts_with("oidc:") && a.len() <= 200)
+        .filter(|a| (a.starts_with("oidc:") || a.starts_with("portal:")) && a.len() <= 200)
 }
 
 #[cfg(test)]

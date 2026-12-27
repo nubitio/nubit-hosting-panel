@@ -1,0 +1,138 @@
+//! Comandos `app.*` del portal. Las lecturas responden en la vuelta; reiniciar,
+//! volver atrás y cambiar variables corren en un proceso aparte, como un
+//! deploy, para que el agente siga atendiendo.
+
+use std::path::Path;
+
+use color_eyre::eyre::{Result, bail, eyre};
+use serde_json::Value;
+
+use super::{
+    command::{AgentCommand, COMMAND_VERSION, Executor, Outcome},
+    journal, log,
+};
+use crate::{ci_deploy, config::Config, portal, store::Store};
+
+const DEFAULT_LOG_LINES: u64 = 200;
+
+pub fn handles(executor: &Executor, kind: &str) -> bool {
+    kind != ci_deploy::KIND
+        && kind.starts_with("app.")
+        && executor.profile.capabilities().contains(&kind)
+}
+
+pub fn run(
+    cfg: &Config,
+    store: &Store,
+    exe: &Path,
+    running: &mut Vec<(AgentCommand, ci_deploy::Started)>,
+    cmd: &AgentCommand,
+) {
+    let known = journal::is_recorded(store, &cmd.id).unwrap_or(true)
+        || running.iter().any(|(other, _)| other.id == cmd.id);
+    if known {
+        return;
+    }
+    log(&format!("ejecutando {} id={}", cmd.kind, cmd.id));
+    let outcome = match dispatch(cfg, store, exe, cmd) {
+        Ok(Done::Now(output)) => Outcome::succeeded(output),
+        Ok(Done::Later(started)) => {
+            running.push((cmd.clone(), started));
+            return;
+        }
+        Err(e) => {
+            log(&format!("{} id={}: {e}", cmd.kind, cmd.id));
+            Outcome::failed(e.to_string())
+        }
+    };
+    if let Err(e) = journal::record(store, cmd, &outcome) {
+        log(&format!(
+            "{} id={}: no se pudo registrar: {e}",
+            cmd.kind, cmd.id
+        ));
+    }
+}
+
+enum Done {
+    Now(Value),
+    Later(ci_deploy::Started),
+}
+
+fn dispatch(cfg: &Config, store: &Store, exe: &Path, cmd: &AgentCommand) -> Result<Done> {
+    if cmd.version != COMMAND_VERSION {
+        bail!("command version {} is not supported", cmd.version);
+    }
+    let reference = cmd.payload["app"]
+        .as_str()
+        .ok_or_else(|| eyre!("payload has no app"))?;
+    match cmd.kind.as_str() {
+        "app.status" => Ok(Done::Now(portal::status(cfg, store, reference)?)),
+        "app.logs" => Ok(Done::Now(portal::logs(
+            store,
+            reference,
+            cmd.payload["role"].as_str(),
+            cmd.payload["lines"].as_u64().unwrap_or(DEFAULT_LOG_LINES),
+        )?)),
+        kind => {
+            // El permiso se comprueba aquí y otra vez en el proceso que actúa.
+            let (app, keys) = portal::allowed(store, reference)?;
+            let (action, stdin) = match kind {
+                "app.restart" => ("restart", None),
+                "app.rollback" => ("rollback", None),
+                "app.env.set" => {
+                    let changes: portal::EnvChanges =
+                        serde_json::from_value(cmd.payload["secretChanges"].clone())
+                            .map_err(|_| eyre!("payload has no valid changes"))?;
+                    portal::check_changes(&changes, &keys)?;
+                    ("env", Some(serde_json::to_string(&changes)?))
+                }
+                other => bail!("`{other}` is advertised but not implemented"),
+            };
+            let args = ["app", "portal-run", &app.client_slug, &app.slug, action]
+                .map(String::from)
+                .to_vec();
+            Ok(Done::Later(ci_deploy::start_local(
+                exe,
+                args,
+                stdin,
+                actor(&cmd.payload),
+                format!("{action} de {reference}"),
+            )?))
+        }
+    }
+}
+
+/// Quién lo pidió en el portal (`portal:<id de cliente>`), para el historial.
+fn actor(payload: &Value) -> String {
+    payload["actor"]
+        .as_str()
+        .filter(|a| {
+            a.strip_prefix("portal:").is_some_and(|id| {
+                !id.is_empty() && id.len() <= 20 && id.chars().all(|c| c.is_ascii_digit())
+            })
+        })
+        .unwrap_or("portal:0")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_portal_commands_of_the_profile_are_taken() {
+        let containers = Executor::containers();
+        assert!(handles(&containers, "app.status"));
+        assert!(!handles(&containers, "app.deploy"));
+        assert!(!handles(&containers, "app.delete"));
+        assert!(!handles(&containers, "system.ping"));
+    }
+
+    #[test]
+    fn the_actor_is_only_a_portal_customer() {
+        assert_eq!(actor(&json!({ "actor": "portal:12" })), "portal:12");
+        assert_eq!(actor(&json!({ "actor": "oidc:x" })), "portal:0");
+        assert_eq!(actor(&json!({})), "portal:0");
+    }
+}

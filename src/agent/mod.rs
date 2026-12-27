@@ -15,6 +15,7 @@
 //! un comando ni un deploy a medias; systemd lo vuelve a levantar con la
 //! versión nueva.
 
+pub mod apps;
 pub mod client;
 pub mod command;
 pub mod inventory;
@@ -176,7 +177,9 @@ pub fn run(cfg: &Config, store: &Store) -> Result<()> {
                 start_deploy(store, &verifier, &exe, &mut deploys, cmd);
                 continue;
             }
-            if let Err(e) = process(store, &locks_dir, &executor, cmd) {
+            if apps::handles(&executor, &cmd.kind) {
+                apps::run(cfg, store, &exe, &mut deploys, cmd);
+            } else if let Err(e) = process(store, &locks_dir, &executor, cmd) {
                 // Sin registro no se reporta nada: Control lo reenviará cuando
                 // venza la concesión, y el comando es idempotente.
                 log(&format!("comando {} ({}): {e}", cmd.id, cmd.kind));
@@ -307,15 +310,12 @@ fn finish_deploys(store: &Store, deploys: &mut Vec<(AgentCommand, ci_deploy::Sta
             Outcome {
                 status: command::Status::Failed,
                 output: Some(finished.output()),
-                error: Some(format!(
-                    "el deploy terminó con código {}",
-                    finished.exit_code
-                )),
+                error: Some(format!("terminó con código {}", finished.exit_code)),
             }
         };
         log(&format!(
-            "app.deploy id={}: {} terminó con código {}",
-            cmd.id, started.what, finished.exit_code
+            "{} id={}: {} terminó con código {}",
+            cmd.kind, cmd.id, started.what, finished.exit_code
         ));
         if let Err(e) = journal::record(store, &cmd, &outcome) {
             log(&format!(

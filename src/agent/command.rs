@@ -27,6 +27,8 @@ pub const NOT_KEPT: &[&str] = &[
     "site.logs.read",
     "site.usage",
     "app.deploy",
+    "app.status",
+    "app.logs",
 ];
 
 /// Cómo aloja sitios este servidor.
@@ -58,7 +60,15 @@ impl Profile {
     /// `capabilities`, así Control sabe qué puede encolar aquí.
     pub fn capabilities(self) -> &'static [&'static str] {
         match self {
-            Profile::Containers => &["system.ping", "app.deploy"],
+            Profile::Containers => &[
+                "system.ping",
+                "app.deploy",
+                "app.status",
+                "app.logs",
+                "app.restart",
+                "app.rollback",
+                "app.env.set",
+            ],
             Profile::IspConfig => &["system.ping", "site.logs.read", "site.usage", "app.deploy"],
         }
     }
@@ -216,6 +226,8 @@ impl Executor {
             }
             // Corre en segundo plano desde la vuelta del agente (crate::ci_deploy).
             "app.deploy" => bail!("app.deploy is run by the agent loop, not by the executor"),
+            // Necesitan la base de hostingctl: los atiende el bucle del agente (super::apps).
+            other if other.starts_with("app.") => bail!("`{other}` is run by the agent loop"),
             other => bail!("`{other}` is advertised but not implemented"),
         }
     }

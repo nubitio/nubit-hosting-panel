@@ -427,6 +427,15 @@ const MIGRATIONS: &[&str] = &[
         expires_at INTEGER NOT NULL
     );
     "#,
+    // v15 — qué apps puede ver y operar el portal de nubit-control, y qué
+    // variables puede cambiar
+    r#"
+    CREATE TABLE IF NOT EXISTS app_portal_grants (
+        app_id TEXT PRIMARY KEY REFERENCES apps(id) ON DELETE CASCADE,
+        env_keys TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    );
+    "#,
 ];
 
 impl Store {
@@ -1657,6 +1666,39 @@ pub enum OidcTarget {
 }
 
 impl Store {
+    /// Habilita (o cambia) el portal para una app.
+    pub fn put_portal_grant(&self, app_id: &str, env_keys: &[String]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_portal_grants (app_id, env_keys, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(app_id) DO UPDATE SET env_keys = excluded.env_keys",
+            params![
+                app_id,
+                serde_json::to_string(env_keys)?,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Las variables que el portal puede cambiar; `None` si la app no está habilitada.
+    pub fn portal_grant(&self, app_id: &str) -> Result<Option<Vec<String>>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT env_keys FROM app_portal_grants WHERE app_id = ?1")?;
+        let mut rows = stmt.query([app_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(serde_json::from_str(&row.get::<_, String>(0)?)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn delete_portal_grant(&self, app_id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM app_portal_grants WHERE app_id = ?1", [app_id])?
+            > 0)
+    }
+
     pub fn put_oidc_grant(&self, grant: &OidcGrant) -> Result<()> {
         validate_slug(&grant.name)?;
         let (app_id, hook) = match &grant.target {
