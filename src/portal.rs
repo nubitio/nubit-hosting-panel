@@ -118,7 +118,8 @@ fn variable(key: &str, value: Option<&str>) -> Value {
     json!({
         "key": key,
         "set": value.is_some(),
-        "secret": secret,
+        // No `secret`: Control borra de los resultados toda clave con ese nombre.
+        "hidden": secret,
         "value": value.filter(|_| !secret),
     })
 }
@@ -280,6 +281,7 @@ mod tests {
         let secret = variable("CULQI_SECRET_KEY", Some("sk_live_123456789"));
         assert_eq!(secret["value"], Value::Null);
         assert_eq!(secret["set"], true);
+        assert_eq!(secret["hidden"], true);
         let plain = variable("MONITOR_MARKUP_PEN", Some("50"));
         assert_eq!(plain["value"], "50");
         assert_eq!(variable("MONITOR_MARKUP_PEN", Some(""))["set"], false);
