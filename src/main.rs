@@ -15,8 +15,10 @@ mod mssql;
 mod offsite;
 mod oidc;
 mod portal;
+mod presign;
 mod schedule;
 mod secrets;
+mod services;
 mod ssh;
 mod stack;
 mod store;
@@ -906,7 +908,53 @@ struct AppCommand {
 }
 
 #[derive(Subcommand)]
+enum ServiceSubcommand {
+    /// Crear un postgres para la app de un cliente externo
+    Add {
+        client: String,
+        app: String,
+        /// Variable de la app que recibe la conexión
+        #[arg(long = "env", default_value = "DATABASE_URL")]
+        env_key: String,
+    },
+    /// Registrar un postgres que ya corre (no se toca)
+    Adopt {
+        client: String,
+        app: String,
+        container: String,
+    },
+    List,
+    /// Dejar de respaldar y ofrecer un servicio; no borra contenedor ni datos
+    Forget {
+        client: String,
+        app: String,
+    },
+    /// Respaldar todos los servicios registrados
+    Backup {
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Bucket desde el que se descargan los respaldos; la clave secreta se lee
+    /// oculta o por stdin
+    Downloads {
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        region: String,
+        #[arg(long)]
+        bucket: String,
+        #[arg(long)]
+        access_key: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum AppSubcommand {
+    /// Servicios de datos de las apps: crear, registrar, respaldar
+    Service {
+        #[command(subcommand)]
+        command: ServiceSubcommand,
+    },
     Add {
         client: String,
         slug: String,
@@ -962,7 +1010,7 @@ enum AppSubcommand {
     PortalRun {
         client: String,
         app: String,
-        /// restart, rollback, env o exec (los datos llegan en JSON por stdin)
+        /// restart, rollback, env, exec o download (los datos llegan por stdin)
         action: String,
     },
     AliasDelete {
@@ -1541,6 +1589,65 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                     println!("{client}/{app} no estaba habilitada");
                 }
             }
+            AppSubcommand::Service { command } => match command {
+                ServiceSubcommand::Add {
+                    client,
+                    app,
+                    env_key,
+                } => {
+                    let target = find_app(store, &client, &app)?;
+                    let name = services::create_postgres(cfg, store, &target, &env_key)?;
+                    println!("{name} creado; {env_key} se aplica en el próximo deploy");
+                }
+                ServiceSubcommand::Adopt {
+                    client,
+                    app,
+                    container,
+                } => {
+                    let target = find_app(store, &client, &app)?;
+                    services::adopt_postgres(store, &target, &container)?;
+                    println!("{container} registrado para {client}/{app}");
+                }
+                ServiceSubcommand::List => {
+                    for app in store.list_apps()? {
+                        for s in store.app_services(&app.id)? {
+                            println!(
+                                "{}/{}\t{}\t{}\t{}",
+                                app.client_slug,
+                                app.slug,
+                                s.kind,
+                                s.container,
+                                s.last_backup_at.as_deref().unwrap_or("sin respaldo")
+                            );
+                        }
+                    }
+                }
+                ServiceSubcommand::Forget { client, app } => {
+                    let target = find_app(store, &client, &app)?;
+                    if store.delete_app_service(&target.id, services::POSTGRES)? {
+                        println!("servicio olvidado; el contenedor y los datos siguen ahí");
+                    } else {
+                        println!("{client}/{app} no tiene servicios registrados");
+                    }
+                }
+                ServiceSubcommand::Backup { dir } => services::backup_all(store, &dir)?,
+                ServiceSubcommand::Downloads {
+                    endpoint,
+                    region,
+                    bucket,
+                    access_key,
+                } => {
+                    let secret_key = envfile::prompt_hidden("clave secreta: ")?;
+                    services::save_downloads(&services::Downloads {
+                        endpoint,
+                        region,
+                        bucket,
+                        access_key,
+                        secret_key,
+                    })?;
+                    println!("descargas configuradas");
+                }
+            },
             AppSubcommand::PortalList => {
                 for app in store.list_apps()? {
                     if let Some(keys) = store.portal_grant(&app.id)? {
@@ -1576,6 +1683,14 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                             serde_json::from_reader(std::io::stdin().lock())?;
                         let code = portal::exec(cfg, store, &reference, &request)?;
                         std::process::exit(code);
+                    }
+                    "download" => {
+                        let mut kind = String::new();
+                        std::io::stdin().read_line(&mut kind)?;
+                        let access = portal::allowed(cfg, store, &reference)?;
+                        portal::check_download(&access, store, kind.trim())?;
+                        let link = services::download_link(cfg, store, &access.app, kind.trim())?;
+                        println!("{link}");
                     }
                     other => color_eyre::eyre::bail!("acción desconocida: {other}"),
                 }

@@ -870,7 +870,7 @@ pub fn parse_assignment(arg: &str) -> Result<(String, String)> {
     }
 }
 
-fn prompt_hidden(prompt: &str) -> Result<String> {
+pub(crate) fn prompt_hidden(prompt: &str) -> Result<String> {
     if !io::stdin().is_terminal() {
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line)?;
