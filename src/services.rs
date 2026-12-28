@@ -206,8 +206,10 @@ pub fn backup_all(store: &Store, dir: &Path) -> Result<()> {
     for app in store.list_apps()? {
         for service in store.app_services(&app.id)? {
             let name = format!("{}_{}.{}.sql.gz", app.client_slug, app.slug, service.kind);
-            match dump(&service, &dir.join(&name)) {
+            let path = dir.join(&name);
+            match dump(&service, &path) {
                 Ok(bytes) => {
+                    store.put_app_backup(&app.id, &service.kind, &path.canonicalize()?, bytes)?;
                     store.set_app_service_backup(&app.id, &service.kind, bytes)?;
                     println!("ok {name} {bytes} bytes");
                 }

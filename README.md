@@ -552,6 +552,9 @@ hostingctl app service downloads --endpoint https://s3.<region>.wasabisys.com --
   --bucket <bucket> --access-key <id>                     # la clave secreta se escribe oculta
 ```
 
+El dueño también puede **restaurar** un respaldo diario desde el portal (los últimos 14). Se carga en una base aparte y
+solo si entra completo reemplaza a la actual, que queda como `<base>_before_restore` para poder deshacer.
+
 El enlace vence en 15 minutos. `service forget` deja de respaldar y ofrecer el servicio; no borra datos.
 
 Para una app que no es de un cliente externo (sigue en la red compartida, sin consola):
