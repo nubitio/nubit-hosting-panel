@@ -2,9 +2,11 @@
 //! servidor: estado, logs, reiniciar, volver a la versión anterior y cambiar
 //! variables.
 //!
-//! Decide el servidor, no Control: sin un permiso local (`app portal-allow`)
-//! no se lee ni se cambia nada, y solo las variables de ese permiso se ven o se
-//! escriben. Los secretos se pueden reemplazar, nunca leer.
+//! Decide el servidor, no Control. Las apps de un cliente externo (`client
+//! tenant`) se operan enteras: todas sus variables y comandos dentro de sus
+//! propios contenedores (ya corre ahí cualquier código con un push). El resto
+//! necesita un permiso local (`app portal-allow`) y solo ve esas variables.
+//! Los secretos se pueden reemplazar, nunca leer.
 
 use std::{
     io::Read,
@@ -20,11 +22,35 @@ use crate::{
     config::Config,
     deploy, docker, envfile, secrets,
     store::{App, RoleKind, Store},
+    tenant,
 };
 
 const MAX_LOG_BYTES: usize = 64 * 1024;
 const MAX_LOG_LINES: u64 = 500;
 const HISTORY: usize = 10;
+const MAX_COMMAND_BYTES: usize = 4000;
+/// Lo que puede durar un comando del portal dentro del contenedor.
+const COMMAND_SECONDS: &str = "600";
+
+/// Qué puede hacer el portal con una app.
+pub struct Access {
+    pub app: App,
+    /// Cliente externo: variables libres y consola.
+    pub tenant: bool,
+    /// Variables que el portal ve; si no es `tenant`, las únicas que cambia.
+    pub keys: Vec<String>,
+    /// Apuntan a OpenBao: las administra la plataforma.
+    pub locked: Vec<String>,
+}
+
+/// Comando pedido desde la consola del portal.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exec {
+    #[serde(default)]
+    pub role: Option<String>,
+    pub command: String,
+}
 
 /// Cambios de variables pedidos desde el portal.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -36,9 +62,9 @@ pub struct EnvChanges {
     pub unset: Vec<String>,
 }
 
-/// La app `cliente/app`, solo si tiene permiso de portal; devuelve también las
-/// variables permitidas. Una app sin permiso y una que no existe responden igual.
-pub fn allowed(store: &Store, reference: &str) -> Result<(App, Vec<String>)> {
+/// La app `cliente/app`, solo si el portal puede operarla. Una app sin permiso
+/// y una que no existe responden igual.
+pub fn allowed(cfg: &Config, store: &Store, reference: &str) -> Result<Access> {
     let denied = || eyre!("`{reference}` no está habilitada para el portal en este servidor");
     let (client, slug) = reference.split_once('/').ok_or_else(denied)?;
     let app = store
@@ -46,24 +72,39 @@ pub fn allowed(store: &Store, reference: &str) -> Result<(App, Vec<String>)> {
         .into_iter()
         .find(|a| a.client_slug == client && a.slug == slug)
         .ok_or_else(denied)?;
-    let keys = store.portal_grant(&app.id)?.ok_or_else(denied)?;
-    Ok((app, keys))
+    let file = envfile::load(&deploy::app_env_file(cfg, &app))?;
+    let tenant = tenant::is_tenant(store, &app)? && store.deploy_target(&app.id)?.is_some();
+    let keys = if tenant {
+        file.keys().into_iter().map(String::from).collect()
+    } else {
+        store.portal_grant(&app.id)?.ok_or_else(denied)?
+    };
+    let locked = keys
+        .iter()
+        .filter(|k| file.get(k).is_some_and(secrets::is_ref))
+        .cloned()
+        .collect();
+    Ok(Access {
+        app,
+        tenant,
+        keys,
+        locked,
+    })
 }
 
 /// Comprueba que los cambios solo tocan variables permitidas y que los valores
-/// se pueden guardar. Una referencia a OpenBao no se acepta: la escribiría
-/// quien no puede leer el secreto al que apunta.
-pub fn check_changes(changes: &EnvChanges, keys: &[String]) -> Result<()> {
+/// se pueden guardar. Una referencia a OpenBao no se acepta ni se pisa.
+pub fn check_changes(changes: &EnvChanges, access: &Access) -> Result<()> {
     if changes.set.is_empty() && changes.unset.is_empty() {
         bail!("no hay cambios");
     }
     for key in changes.set.keys().chain(&changes.unset) {
-        if !keys.contains(key) {
+        if access.locked.contains(key) || (!access.tenant && !access.keys.contains(key)) {
             bail!("`{key}` no se puede cambiar desde el portal");
         }
+        envfile::validate_key(key)?;
     }
     for (key, value) in &changes.set {
-        envfile::validate_key(key)?;
         envfile::validate_value(key, value)?;
         if secrets::is_ref(value) {
             bail!("{key}: no se admite una referencia a OpenBao");
@@ -72,8 +113,54 @@ pub fn check_changes(changes: &EnvChanges, keys: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// El contenedor web o el de un worker (`role`).
+fn container(store: &Store, app: &App, role: Option<&str>) -> Result<String> {
+    let Some(name) = role else {
+        return docker::app_container(&app.upstream)
+            .ok_or_else(|| eyre!("la app no tiene un contenedor"));
+    };
+    let known = store
+        .list_deploy_roles(&app.id)?
+        .iter()
+        .any(|r| r.name == name && matches!(r.kind, RoleKind::Worker));
+    if !known {
+        bail!("la app no tiene el proceso `{name}`");
+    }
+    Ok(deploy::role_container(app, name))
+}
+
+/// Corre un comando dentro del contenedor de la app, con la salida en la del
+/// proceso, y devuelve su código de salida.
+pub fn exec(cfg: &Config, store: &Store, reference: &str, request: &Exec) -> Result<i32> {
+    let access = allowed(cfg, store, reference)?;
+    check_command(&access, request)?;
+    let container = container(store, &access.app, request.role.as_deref())?;
+    // El límite se pone dentro: matar a `docker exec` no mata lo que corre.
+    let script = format!(
+        "if command -v timeout >/dev/null 2>&1; then exec timeout -s KILL {COMMAND_SECONDS} sh -c \"$0\"; else exec sh -c \"$0\"; fi"
+    );
+    let status = Command::new("docker")
+        .args(["exec", &container, "sh", "-c", &script, &request.command])
+        .stdin(Stdio::null())
+        .status()
+        .wrap_err("docker exec")?;
+    Ok(status.code().unwrap_or(1))
+}
+
+pub fn check_command(access: &Access, request: &Exec) -> Result<()> {
+    if !access.tenant {
+        bail!("esta app no tiene consola en el portal");
+    }
+    let command = request.command.trim();
+    if command.is_empty() || command.len() > MAX_COMMAND_BYTES || command.contains('\0') {
+        bail!("comando vacío o demasiado largo");
+    }
+    Ok(())
+}
+
 pub fn status(cfg: &Config, store: &Store, reference: &str) -> Result<Value> {
-    let (app, keys) = allowed(store, reference)?;
+    let access = allowed(cfg, store, reference)?;
+    let app = &access.app;
     let history = store.list_deploys(&app.id, HISTORY)?;
     let image = deploy::current_image(store, &app.id).ok();
     let container = docker::app_container(&app.upstream);
@@ -83,14 +170,19 @@ pub fn status(cfg: &Config, store: &Store, reference: &str) -> Result<Value> {
         .iter()
         .filter(|r| matches!(r.kind, RoleKind::Worker))
         .map(|r| {
-            let (state, _) = inspect(&deploy::role_container(&app, &r.name));
+            let (state, _) = inspect(&deploy::role_container(app, &r.name));
             json!({ "name": r.name, "state": state })
         })
         .collect();
-    let file = envfile::load(&deploy::app_env_file(cfg, &app))?;
-    let env: Vec<Value> = keys
+    let file = envfile::load(&deploy::app_env_file(cfg, app))?;
+    let env: Vec<Value> = access
+        .keys
         .iter()
-        .map(|key| variable(key, file.get(key)))
+        .map(|key| {
+            let mut out = variable(key, file.get(key));
+            out["locked"] = json!(access.locked.contains(key));
+            out
+        })
         .collect();
     Ok(json!({
         "domain": app.domain,
@@ -105,6 +197,8 @@ pub fn status(cfg: &Config, store: &Store, reference: &str) -> Result<Value> {
             "origin": origin(&d.actor),
         })).collect::<Vec<_>>(),
         "env": env,
+        // Consola y variables nuevas.
+        "console": access.tenant,
     }))
 }
 
@@ -158,22 +252,15 @@ fn inspect(container: &str) -> (String, Option<String>) {
 }
 
 /// Las últimas líneas del contenedor web o de un worker (`role`).
-pub fn logs(store: &Store, reference: &str, role: Option<&str>, lines: u64) -> Result<Value> {
-    let (app, _) = allowed(store, reference)?;
-    let container = match role {
-        None => docker::app_container(&app.upstream)
-            .ok_or_else(|| eyre!("la app no tiene un contenedor"))?,
-        Some(name) => {
-            let known = store
-                .list_deploy_roles(&app.id)?
-                .iter()
-                .any(|r| r.name == name && matches!(r.kind, RoleKind::Worker));
-            if !known {
-                bail!("la app no tiene el proceso `{name}`");
-            }
-            deploy::role_container(&app, name)
-        }
-    };
+pub fn logs(
+    cfg: &Config,
+    store: &Store,
+    reference: &str,
+    role: Option<&str>,
+    lines: u64,
+) -> Result<Value> {
+    let access = allowed(cfg, store, reference)?;
+    let container = container(store, &access.app, role)?;
     let text = tail(&container, lines.clamp(1, MAX_LOG_LINES))?;
     Ok(json!({ "log": text }))
 }
@@ -208,8 +295,9 @@ pub fn apply_env(
     changes: &EnvChanges,
     opts: &deploy::Options,
 ) -> Result<()> {
-    let (app, keys) = allowed(store, reference)?;
-    check_changes(changes, &keys)?;
+    let access = allowed(cfg, store, reference)?;
+    check_changes(changes, &access)?;
+    let app = access.app;
     let path = deploy::app_env_file(cfg, &app);
     let previous = envfile::load(&path)?;
     let mut next = previous.clone();
@@ -245,6 +333,23 @@ fn restore(path: &Path, previous: &envfile::EnvFile) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn access(tenant: bool) -> Access {
+        Access {
+            app: App {
+                id: "1".into(),
+                client_slug: "acme".into(),
+                slug: "shop".into(),
+                domain: "shop.test".into(),
+                upstream: "acme_shop_live:80".into(),
+                notes: None,
+                created_at: chrono::Utc::now(),
+            },
+            tenant,
+            keys: keys(),
+            locked: vec![],
+        }
+    }
+
     fn keys() -> Vec<String> {
         vec!["CULQI_SECRET_KEY".into(), "MONITOR_MARKUP_PEN".into()]
     }
@@ -261,19 +366,43 @@ mod tests {
 
     #[test]
     fn only_granted_variables_can_change() {
-        assert!(check_changes(&changes(&[("MONITOR_MARKUP_PEN", "60")], &[]), &keys()).is_ok());
-        assert!(check_changes(&changes(&[], &["CULQI_SECRET_KEY"]), &keys()).is_ok());
-        assert!(check_changes(&changes(&[("DATABASE_URL", "x")], &[]), &keys()).is_err());
-        assert!(check_changes(&changes(&[], &["DATABASE_URL"]), &keys()).is_err());
-        assert!(check_changes(&changes(&[], &[]), &keys()).is_err());
+        assert!(
+            check_changes(
+                &changes(&[("MONITOR_MARKUP_PEN", "60")], &[]),
+                &access(false)
+            )
+            .is_ok()
+        );
+        assert!(check_changes(&changes(&[], &["CULQI_SECRET_KEY"]), &access(false)).is_ok());
+        assert!(check_changes(&changes(&[("DATABASE_URL", "x")], &[]), &access(false)).is_err());
+        assert!(check_changes(&changes(&[], &["DATABASE_URL"]), &access(false)).is_err());
+        assert!(check_changes(&changes(&[], &[]), &access(false)).is_err());
     }
 
     #[test]
     fn a_value_cannot_add_a_line_or_point_at_openbao() {
         let two_lines = changes(&[("MONITOR_MARKUP_PEN", "1\nDATABASE_URL=x")], &[]);
-        assert!(check_changes(&two_lines, &keys()).is_err());
+        assert!(check_changes(&two_lines, &access(false)).is_err());
         let reference = changes(&[("CULQI_SECRET_KEY", "openbao:servers/ops/x#y")], &[]);
-        assert!(check_changes(&reference, &keys()).is_err());
+        assert!(check_changes(&reference, &access(false)).is_err());
+    }
+
+    #[test]
+    fn a_tenant_adds_variables_but_not_over_the_platform_ones() {
+        let mut mine = access(true);
+        assert!(check_changes(&changes(&[("NEW_ONE", "x")], &[]), &mine).is_ok());
+        mine.locked = vec!["DATABASE_URL".into()];
+        assert!(check_changes(&changes(&[], &["DATABASE_URL"]), &mine).is_err());
+    }
+
+    #[test]
+    fn only_a_tenant_has_a_console() {
+        let request = Exec {
+            role: None,
+            command: "ls".into(),
+        };
+        assert!(check_command(&access(true), &request).is_ok());
+        assert!(check_command(&access(false), &request).is_err());
     }
 
     #[test]

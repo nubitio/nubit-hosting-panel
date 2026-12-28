@@ -29,6 +29,7 @@ use crate::{
     config::Config,
     docker,
     store::{App, DeployKey, DeployRole, DeployTarget, RoleKind, Store},
+    tenant,
 };
 
 /// Label que marca un contenedor como propio de hostingctl; su valor es el id de la app.
@@ -85,6 +86,15 @@ fn run_as(
     let _lock = DeployLock::acquire(&cfg.data_dir.join("locks"), app_id)?;
     // Releer la app con el lock tomado: otro deploy pudo cambiar su upstream.
     let app = load_app(store, app_id)?;
+    // La app de un cliente va en su red en vez de la compartida.
+    let (mut cfg, mut target) = (cfg.clone(), target);
+    if tenant::is_tenant(store, &app)? {
+        tenant::ensure_network(&cfg, &app)?;
+        target.networks.retain(|n| *n != cfg.deploy_network);
+        cfg.deploy_network = tenant::network(&app);
+        cfg.isolate = true;
+    }
+    let cfg = &cfg;
     let plan = plan_containers(&app, docker::active_color(&container_base(&app)));
     // El historial muestra qué deploys no corrieron las migraciones.
     let actor = if opts.skip_tasks {
@@ -708,6 +718,12 @@ fn run_args(
         &target.volumes,
     ));
     args.extend(["--restart".into(), "unless-stopped".into()]);
+    if cfg.isolate {
+        args.extend(tenant::hardening(
+            target.memory.is_some(),
+            target.cpus.is_some(),
+        ));
+    }
     // La web entra a la red de Caddy y a las del stack (base de datos, etc.);
     // en estas últimas, con sus alias.
     args.push("--network".into());
@@ -753,6 +769,12 @@ fn role_args(
         &role_env_files(cfg, app, role),
         &role.volumes,
     ));
+    if cfg.isolate {
+        args.extend(tenant::hardening(
+            role.memory.is_some(),
+            role.cpus.is_some(),
+        ));
+    }
     // Los roles no reciben tráfico: no entran a la red de Caddy salvo que la app
     // no tenga otra.
     let networks: Vec<&String> = if target.networks.is_empty() {

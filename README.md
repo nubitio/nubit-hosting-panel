@@ -518,21 +518,33 @@ Esto escribe `/etc/hostingctl/agent.env` (0600) con `NUBIT_CONTROL_URL`, `NUBIT_
 defecto, pausa tras un error) y `NUBIT_CONTROL_ALLOW_HTTP=1` (solo pruebas; sin ella se exige HTTPS salvo en loopback).
 `hostingctl agent uninstall` detiene y quita el servicio y conserva el archivo del token.
 
-### Apps en el portal de nubit-control
+### Clientes externos y apps en el portal de nubit-control
 
-El cliente puede ver y operar su app desde el portal (estado, historial, logs, reiniciar, volver a la versión
-anterior y cambiar variables). Decide el servidor: sin este permiso el agente rechaza todo, y solo las variables
-listadas se ven o se cambian. Los secretos se pueden reemplazar, nunca leer. Un valor nuevo se guarda en el
-archivo de la app (0600); si antes era una referencia a OpenBao, deja de serlo.
+Se marca el cliente una vez y vale para todas sus apps, actuales y futuras:
 
 ```bash
-hostingctl app portal-allow compuexpress compuexpress --env MONITOR_MARKUP_PEN,CULQI_SECRET_KEY
-hostingctl app portal-list
-hostingctl app portal-revoke compuexpress compuexpress
+hostingctl client tenant acme          # --off para quitarlo
+hostingctl deploy run acme shop <ref>  # las apps ya desplegadas cambian en su próximo deploy
 ```
 
-No incluyas `DATABASE_URL`, `S3_*` ni nada que apunte a la infraestructura. Si el despliegue con las variables
-nuevas no arranca, se restauran las anteriores y la app sigue sirviendo.
+- Cada app corre en su propia red (`zz_app_<cliente>_<app>`, `/27` de `10.210.0.0/16`), a la que solo se suma
+  Caddy. No llega a la red compartida ni a las apps de otros. Las redes de su propio stack se mantienen.
+- `no-new-privileges`, sin `NET_RAW`, 512 procesos; 512 MB y 2 CPU si el deploy no dice otros límites.
+- El portal ve el estado y los registros, reinicia, vuelve atrás, cambia o agrega cualquier variable y ejecuta
+  comandos dentro de sus contenedores (máximo 10 minutos). No agrega poder: con un push ya corre ahí lo que quiera.
+  Las variables que apuntan a OpenBao son de la plataforma: no se cambian desde el portal.
+- El agente vuelve a conectar Caddy a esas redes si se recrea su contenedor.
+
+Para una app que no es de un cliente externo (sigue en la red compartida, sin consola):
+
+```bash
+hostingctl app portal-allow <cliente> <app> --env MARKUP,API_KEY
+hostingctl app portal-list
+hostingctl app portal-revoke <cliente> <app>
+```
+
+Los secretos se pueden reemplazar, nunca leer. Si el despliegue con las variables nuevas no arranca, se restauran
+las anteriores y la app sigue sirviendo.
 
 ## Export/import metadata
 

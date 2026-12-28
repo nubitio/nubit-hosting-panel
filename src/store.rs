@@ -436,6 +436,13 @@ const MIGRATIONS: &[&str] = &[
         created_at TEXT NOT NULL
     );
     "#,
+    // Clientes externos: sus apps corren aisladas y se operan desde el portal.
+    r#"
+    CREATE TABLE IF NOT EXISTS tenant_clients (
+        client_id TEXT PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL
+    );
+    "#,
 ];
 
 impl Store {
@@ -1667,6 +1674,30 @@ pub enum OidcTarget {
 
 impl Store {
     /// Habilita (o cambia) el portal para una app.
+    pub fn set_client_tenant(&self, client_id: &str, tenant: bool) -> Result<()> {
+        if tenant {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO tenant_clients (client_id, created_at) VALUES (?1, ?2)",
+                params![client_id, Utc::now().to_rfc3339()],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM tenant_clients WHERE client_id = ?1",
+                [client_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn client_is_tenant(&self, slug: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tenant_clients t
+             JOIN clients c ON c.id = t.client_id WHERE c.slug = ?1)",
+            [slug],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn put_portal_grant(&self, app_id: &str, env_keys: &[String]) -> Result<()> {
         self.conn.execute(
             "INSERT INTO app_portal_grants (app_id, env_keys, created_at) VALUES (?1, ?2, ?3)
