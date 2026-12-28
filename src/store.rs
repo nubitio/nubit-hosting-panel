@@ -466,6 +466,18 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (app_id, kind)
     );
     "#,
+    // Consumo de las apps del portal.
+    r#"
+    CREATE TABLE IF NOT EXISTS app_usage (
+        app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        process TEXT NOT NULL,
+        at TEXT NOT NULL,
+        memory INTEGER NOT NULL,
+        memory_limit INTEGER NOT NULL,
+        cpu REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS app_usage_by_app ON app_usage (app_id, at);
+    "#,
 ];
 
 impl Store {
@@ -1751,6 +1763,62 @@ impl Store {
             "DELETE FROM app_services WHERE app_id = ?1 AND kind = ?2",
             params![app_id, kind],
         )? > 0)
+    }
+
+    pub fn put_usage(
+        &self,
+        app_id: &str,
+        process: &str,
+        at: DateTime<Utc>,
+        sample: &crate::usage::Sample,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_usage (app_id, process, at, memory, memory_limit, cpu)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                app_id,
+                process,
+                at.to_rfc3339(),
+                sample.memory as i64,
+                sample.limit as i64,
+                sample.cpu
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_usage(&self, before: DateTime<Utc>) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM app_usage WHERE at < ?1", [before.to_rfc3339()])?;
+        Ok(())
+    }
+
+    /// Por proceso: su última muestra y la memoria máxima desde `since`.
+    pub fn usage_since(
+        &self,
+        app_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<(String, crate::usage::Sample, u64)>> {
+        // En SQLite las columnas sueltas junto a MAX(at) son las de esa fila.
+        let mut stmt = self.conn.prepare(
+            "SELECT process, MAX(at), memory, memory_limit, cpu,
+                    (SELECT MAX(p.memory) FROM app_usage p
+                     WHERE p.app_id = u.app_id AND p.process = u.process AND p.at >= ?2)
+             FROM app_usage u WHERE app_id = ?1 AND at >= ?2
+             GROUP BY process ORDER BY process",
+        )?;
+        let rows = stmt.query_map(params![app_id, since.to_rfc3339()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                crate::usage::Sample {
+                    memory: r.get::<_, i64>(2)? as u64,
+                    limit: r.get::<_, i64>(3)? as u64,
+                    cpu: r.get(4)?,
+                },
+                r.get::<_, i64>(5)? as u64,
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn set_client_tenant(&self, client_id: &str, tenant: bool) -> Result<()> {

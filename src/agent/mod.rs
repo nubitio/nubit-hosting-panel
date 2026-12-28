@@ -37,7 +37,7 @@ use self::{
     command::{AgentCommand, Executor, IspPaths, Profile},
     ispconfig::{DbDirectory, IspConfigConf},
 };
-use crate::{ci_deploy, config::Config, deploy::DeployLock, oidc, store::Store, tenant};
+use crate::{ci_deploy, config::Config, deploy::DeployLock, oidc, store::Store, tenant, usage};
 
 pub const UNIT_NAME: &str = "hostingctl-agent";
 pub const ENV_FILE: &str = "/etc/hostingctl/agent.env";
@@ -122,6 +122,7 @@ pub fn run(cfg: &Config, store: &Store) -> Result<()> {
 
     let mut last_inventory: Option<Instant> = None;
     let mut last_prune: Option<Instant> = None;
+    let mut last_usage: Option<Instant> = None;
     let verifier = oidc::Verifier::new(oidc::OidcConfig::audience(cfg.deploy_oidc.as_ref()));
     let exe = std::env::current_exe()?;
     let mut deploys: Vec<(AgentCommand, ci_deploy::Started)> = Vec::new();
@@ -148,6 +149,13 @@ pub fn run(cfg: &Config, store: &Store) -> Result<()> {
 
         if let Err(e) = tenant::repair(cfg, store) {
             log(&format!("redes de clientes: {e}"));
+        }
+
+        if last_usage.is_none_or(|t| t.elapsed() >= usage::EVERY) {
+            if let Err(e) = usage::sample(store) {
+                log(&format!("consumo: {e}"));
+            }
+            last_usage = Some(Instant::now());
         }
 
         if let Err(e) = flush(store, &client) {
