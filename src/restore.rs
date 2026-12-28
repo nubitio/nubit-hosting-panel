@@ -23,7 +23,13 @@ const FOREIGN_OWNERS: &str = "SELECT count(*) FROM pg_class c JOIN pg_namespace 
      WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' \
      AND pg_get_userbyid(c.relowner) <> current_user";
 
+/// Restaura `at` en el servicio y anota que se puede deshacer.
 pub fn restore(store: &Store, app: &App, kind: &str, at: &str) -> Result<()> {
+    swap(store, app, kind, at)?;
+    store.set_app_service_restored(&app.id, kind)
+}
+
+fn swap(store: &Store, app: &App, kind: &str, at: &str) -> Result<()> {
     let service = store
         .app_service(&app.id, kind)?
         .ok_or_else(|| eyre!("la app no tiene ese servicio"))?;

@@ -490,6 +490,8 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (app_id, kind, path)
     );
     "#,
+    // Para ofrecer deshacer la última restauración.
+    r#"ALTER TABLE app_services ADD COLUMN restored_at TEXT;"#,
 ];
 
 impl Store {
@@ -1768,6 +1770,22 @@ impl Store {
             params![app_id, kind, Utc::now().to_rfc3339(), bytes as i64],
         )?;
         Ok(())
+    }
+
+    pub fn set_app_service_restored(&self, app_id: &str, kind: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE app_services SET restored_at = ?3 WHERE app_id = ?1 AND kind = ?2",
+            params![app_id, kind, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn app_service_restored(&self, app_id: &str, kind: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT restored_at FROM app_services WHERE app_id = ?1 AND kind = ?2",
+            params![app_id, kind],
+            |r| r.get(0),
+        )?)
     }
 
     /// Anota un respaldo (uno por archivo: repetirlo el mismo día lo reemplaza).

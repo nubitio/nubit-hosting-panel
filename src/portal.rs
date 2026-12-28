@@ -263,6 +263,7 @@ pub fn status(cfg: &Config, store: &Store, reference: &str) -> Result<Value> {
                     .take(RESTORE_POINTS)
                     .map(|(at, _, bytes)| json!({ "at": at, "bytes": bytes }))
                     .collect::<Vec<_>>(),
+                "restoredAt": store.app_service_restored(&app.id, &s.kind)?,
                 "kind": s.kind,
                 "lastBackupAt": s.last_backup_at,
                 "lastBackupBytes": s.last_backup_bytes,
