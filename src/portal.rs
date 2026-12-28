@@ -22,7 +22,7 @@ use crate::{
     config::Config,
     deploy, docker, envfile, secrets, services,
     store::{App, RoleKind, Store},
-    tenant,
+    tenant, usage,
 };
 
 const MAX_LOG_BYTES: usize = 64 * 1024;
@@ -210,6 +210,16 @@ pub fn status(cfg: &Config, store: &Store, reference: &str) -> Result<Value> {
             "origin": origin(&d.actor),
         })).collect::<Vec<_>>(),
         "env": env,
+        "usage": usage::summary(store, app)?
+            .iter()
+            .map(|(process, now, peak)| json!({
+                "process": process,
+                "memory": now.memory,
+                "memoryLimit": now.limit,
+                "memoryPeak": peak,
+                "cpu": now.cpu,
+            }))
+            .collect::<Vec<_>>(),
         // Consola y variables nuevas.
         "console": access.tenant,
         "services": store

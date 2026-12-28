@@ -25,6 +25,7 @@ mod store;
 mod tenant;
 mod tui;
 mod update;
+mod usage;
 mod wp;
 
 use std::{
