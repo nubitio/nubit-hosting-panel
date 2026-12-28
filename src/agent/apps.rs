@@ -11,7 +11,7 @@ use super::{
     command::{AgentCommand, COMMAND_VERSION, Executor, Outcome},
     journal, log,
 };
-use crate::{ci_deploy, config::Config, portal, store::Store};
+use crate::{ci_deploy, config::Config, portal, services, store::Store};
 
 const DEFAULT_LOG_LINES: u64 = 200;
 
@@ -94,6 +94,13 @@ fn dispatch(cfg: &Config, store: &Store, exe: &Path, cmd: &AgentCommand) -> Resu
                     };
                     portal::check_command(&access, &request)?;
                     ("exec", Some(serde_json::to_string(&request)?))
+                }
+                "app.backup.download" => {
+                    let kind = cmd.payload["service"]
+                        .as_str()
+                        .unwrap_or(services::POSTGRES);
+                    portal::check_download(&access, store, kind)?;
+                    ("download", Some(kind.to_string()))
                 }
                 other => bail!("`{other}` is advertised but not implemented"),
             };

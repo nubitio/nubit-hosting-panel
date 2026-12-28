@@ -126,6 +126,17 @@ fn default_key_scope() -> String {
     "deploy".to_string()
 }
 
+/// Un servicio de datos de una app (`crate::services`).
+#[derive(Debug, Clone)]
+pub struct AppService {
+    pub kind: String,
+    pub container: String,
+    /// Variable de la app que la plataforma llenó con la conexión.
+    pub env_key: Option<String>,
+    pub last_backup_at: Option<String>,
+    pub last_backup_bytes: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Client {
     pub id: String,
@@ -441,6 +452,18 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE IF NOT EXISTS tenant_clients (
         client_id TEXT PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
         created_at TEXT NOT NULL
+    );
+    "#,
+    // Servicios de datos de una app: se respaldan y se descargan desde el portal.
+    r#"
+    CREATE TABLE IF NOT EXISTS app_services (
+        app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        container TEXT NOT NULL,
+        env_key TEXT,
+        last_backup_at TEXT,
+        last_backup_bytes INTEGER,
+        PRIMARY KEY (app_id, kind)
     );
     "#,
 ];
@@ -1674,6 +1697,62 @@ pub enum OidcTarget {
 
 impl Store {
     /// Habilita (o cambia) el portal para una app.
+    pub fn put_app_service(
+        &self,
+        app_id: &str,
+        kind: &str,
+        container: &str,
+        env_key: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO app_services (app_id, kind, container, env_key) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(app_id, kind) DO UPDATE SET container = excluded.container,
+             env_key = excluded.env_key, last_backup_at = NULL, last_backup_bytes = NULL",
+            params![app_id, kind, container, env_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn app_services(&self, app_id: &str) -> Result<Vec<AppService>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kind, container, env_key, last_backup_at, last_backup_bytes
+             FROM app_services WHERE app_id = ?1 ORDER BY kind",
+        )?;
+        let rows = stmt.query_map([app_id], |r| {
+            Ok(AppService {
+                kind: r.get(0)?,
+                container: r.get(1)?,
+                env_key: r.get(2)?,
+                last_backup_at: r.get(3)?,
+                last_backup_bytes: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn app_service(&self, app_id: &str, kind: &str) -> Result<Option<AppService>> {
+        Ok(self
+            .app_services(app_id)?
+            .into_iter()
+            .find(|s| s.kind == kind))
+    }
+
+    pub fn set_app_service_backup(&self, app_id: &str, kind: &str, bytes: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE app_services SET last_backup_at = ?3, last_backup_bytes = ?4
+             WHERE app_id = ?1 AND kind = ?2",
+            params![app_id, kind, Utc::now().to_rfc3339(), bytes as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_app_service(&self, app_id: &str, kind: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM app_services WHERE app_id = ?1 AND kind = ?2",
+            params![app_id, kind],
+        )? > 0)
+    }
+
     pub fn set_client_tenant(&self, client_id: &str, tenant: bool) -> Result<()> {
         if tenant {
             self.conn.execute(

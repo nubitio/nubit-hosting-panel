@@ -777,11 +777,11 @@ fn role_args(
     }
     // Los roles no reciben tráfico: no entran a la red de Caddy salvo que la app
     // no tenga otra.
-    let networks: Vec<&String> = if target.networks.is_empty() {
-        vec![&cfg.deploy_network]
-    } else {
-        target.networks.iter().collect()
-    };
+    // Las de un cliente externo entran además a su red: ahí están sus servicios.
+    let mut networks: Vec<&String> = target.networks.iter().collect();
+    if cfg.isolate || networks.is_empty() {
+        networks.push(&cfg.deploy_network);
+    }
     for network in networks {
         args.push("--network".into());
         args.push(network.clone());

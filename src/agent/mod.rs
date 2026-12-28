@@ -310,7 +310,12 @@ fn finish_deploys(store: &Store, deploys: &mut Vec<(AgentCommand, ci_deploy::Sta
         let (cmd, started) = deploys.remove(i);
         // En la consola el código de salida es del comando del cliente: se informa,
         // no es un fallo de la plataforma.
-        let outcome = if finished.exit_code == 0 || cmd.kind == "app.exec" {
+        let outcome = if cmd.kind == "app.backup.download" && finished.exit_code == 0 {
+            // La última línea es el enlace; va aparte del registro.
+            Outcome::succeeded(serde_json::json!({
+                "url": finished.log.trim().lines().last().unwrap_or_default(),
+            }))
+        } else if finished.exit_code == 0 || cmd.kind == "app.exec" {
             Outcome::succeeded(finished.output())
         } else {
             Outcome {

@@ -535,6 +535,25 @@ hostingctl deploy run acme shop <ref>  # las apps ya desplegadas cambian en su p
   Las variables que apuntan a OpenBao son de la plataforma: no se cambian desde el portal.
 - El agente vuelve a conectar Caddy a esas redes si se recrea su contenedor.
 
+#### Bases de datos y descargas
+
+```bash
+hostingctl app service add acme shop                      # postgres propio; llena DATABASE_URL
+hostingctl app service adopt acme shop shop-postgres-1    # uno que ya corre: no se toca
+hostingctl app service list
+hostingctl app service backup --dir /opt/backups/daily/$(date -u +%Y%m%d)   # todos; va en el respaldo diario
+```
+
+Para que el dueño descargue una copia desde el portal hace falta un bucket aparte, con una clave que solo pueda
+`PutObject` y `GetObject` ahí y una regla que borre los objetos al día siguiente:
+
+```bash
+hostingctl app service downloads --endpoint https://s3.<region>.wasabisys.com --region <region> \
+  --bucket <bucket> --access-key <id>                     # la clave secreta se escribe oculta
+```
+
+El enlace vence en 15 minutos. `service forget` deja de respaldar y ofrecer el servicio; no borra datos.
+
 Para una app que no es de un cliente externo (sigue en la red compartida, sin consola):
 
 ```bash

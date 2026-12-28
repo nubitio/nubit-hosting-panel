@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::{
     config::Config,
-    deploy, docker, envfile, secrets,
+    deploy, docker, envfile, secrets, services,
     store::{App, RoleKind, Store},
     tenant,
 };
@@ -79,9 +79,14 @@ pub fn allowed(cfg: &Config, store: &Store, reference: &str) -> Result<Access> {
     } else {
         store.portal_grant(&app.id)?.ok_or_else(denied)?
     };
+    let provided: Vec<String> = store
+        .app_services(&app.id)?
+        .into_iter()
+        .filter_map(|s| s.env_key)
+        .collect();
     let locked = keys
         .iter()
-        .filter(|k| file.get(k).is_some_and(secrets::is_ref))
+        .filter(|k| provided.contains(k) || file.get(k).is_some_and(secrets::is_ref))
         .cloned()
         .collect();
     Ok(Access {
@@ -147,6 +152,14 @@ pub fn exec(cfg: &Config, store: &Store, reference: &str, request: &Exec) -> Res
     Ok(status.code().unwrap_or(1))
 }
 
+/// Solo el dueño de una app de cliente externo descarga sus datos.
+pub fn check_download(access: &Access, store: &Store, kind: &str) -> Result<()> {
+    if !access.tenant || store.app_service(&access.app.id, kind)?.is_none() {
+        bail!("no hay nada que descargar");
+    }
+    Ok(())
+}
+
 pub fn check_command(access: &Access, request: &Exec) -> Result<()> {
     if !access.tenant {
         bail!("esta app no tiene consola en el portal");
@@ -199,6 +212,16 @@ pub fn status(cfg: &Config, store: &Store, reference: &str) -> Result<Value> {
         "env": env,
         // Consola y variables nuevas.
         "console": access.tenant,
+        "services": store
+            .app_services(&app.id)?
+            .iter()
+            .map(|s| json!({
+                "kind": s.kind,
+                "lastBackupAt": s.last_backup_at,
+                "lastBackupBytes": s.last_backup_bytes,
+            }))
+            .collect::<Vec<_>>(),
+        "downloads": access.tenant && services::downloads()?.is_some(),
     }))
 }
 
