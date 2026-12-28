@@ -74,6 +74,7 @@ impl Profile {
                 "app.exec",
                 "app.backup.download",
                 "app.backup.restore",
+                "app.domain.set",
             ],
             Profile::IspConfig => &["system.ping", "site.logs.read", "site.usage", "app.deploy"],
         }

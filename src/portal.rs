@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::{
     config::Config,
-    deploy, docker, envfile, restore, secrets, services,
+    deploy, docker, domains, envfile, restore, secrets, services,
     store::{App, RoleKind, Store},
     tenant, usage,
 };
@@ -190,6 +190,14 @@ fn check_download_access(access: &Access, store: &Store, kind: &str) -> Result<(
     Ok(())
 }
 
+/// Los dominios propios son de clientes externos.
+pub fn check_domain(access: &Access, store: &Store, change: &domains::Change) -> Result<()> {
+    if !access.tenant {
+        bail!("esta app no gestiona dominios en el portal");
+    }
+    domains::check(store, &access.app, change)
+}
+
 pub fn check_command(access: &Access, request: &Exec) -> Result<()> {
     if !access.tenant {
         bail!("esta app no tiene consola en el portal");
@@ -240,6 +248,7 @@ pub fn status(cfg: &Config, store: &Store, reference: &str) -> Result<Value> {
             "origin": origin(&d.actor),
         })).collect::<Vec<_>>(),
         "env": env,
+        "domains": if access.tenant { Some(domains::status(store, app)?) } else { None },
         "usage": usage::summary(store, app)?
             .iter()
             .map(|(process, now, peak)| json!({

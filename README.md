@@ -557,6 +557,9 @@ solo si entra completo reemplaza a la actual, que queda como `<base>_before_rest
 
 El enlace vence en 15 minutos. `service forget` deja de respaldar y ofrecer el servicio; no borra datos.
 
+El dueño agrega **dominios propios** (hasta 5) desde el portal. Cada uno se admite solo si publica el TXT
+`_nubit-verify.<dominio>` con el código de su app; solo se pueden quitar los que él agregó.
+
 Para una app que no es de un cliente externo (sigue en la red compartida, sin consola):
 
 ```bash

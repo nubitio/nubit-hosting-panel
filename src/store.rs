@@ -492,6 +492,8 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // Para ofrecer deshacer la última restauración.
     r#"ALTER TABLE app_services ADD COLUMN restored_at TEXT;"#,
+    // Alias que el dueño agregó desde el portal, los únicos que puede quitar.
+    r#"ALTER TABLE domain_aliases ADD COLUMN by_portal INTEGER NOT NULL DEFAULT 0;"#,
 ];
 
 impl Store {
@@ -1091,6 +1093,31 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn portal_domains(&self, app_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT domain FROM domain_aliases WHERE app_id = ?1 AND by_portal = 1 ORDER BY domain",
+        )?;
+        let rows = stmt.query_map([app_id], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn add_portal_domain(&self, app_id: &str, domain: &str) -> Result<()> {
+        let alias = self.add_domain_alias(app_id, domain)?;
+        self.conn.execute(
+            "UPDATE domain_aliases SET by_portal = 1 WHERE id = ?1",
+            [alias.id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_portal_domain(&self, app_id: &str, domain: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM domain_aliases WHERE app_id = ?1 AND domain = ?2 AND by_portal = 1",
+            params![app_id, domain],
+        )?;
+        Ok(())
     }
 
     pub fn delete_domain_alias(&self, id: &str) -> Result<()> {
