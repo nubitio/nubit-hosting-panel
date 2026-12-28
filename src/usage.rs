@@ -5,6 +5,7 @@ use std::process::Command;
 
 use chrono::{Duration, Utc};
 use color_eyre::eyre::{Result, bail};
+use serde_json::{Value, json};
 
 use crate::{
     deploy, docker,
@@ -59,10 +60,7 @@ pub fn sample(store: &Store) -> Result<()> {
     }
     let running = String::from_utf8_lossy(&out.stdout);
     let now = Utc::now();
-    for app in store.list_apps()? {
-        if !store.client_is_tenant(&app.client_slug)? && store.portal_grant(&app.id)?.is_none() {
-            continue;
-        }
+    for app in portal_apps(store)? {
         for (process, container) in containers(store, &app)? {
             if let Some(sample) = find(&running, &container) {
                 store.put_usage(&app.id, &process, now, &sample)?;
@@ -70,6 +68,49 @@ pub fn sample(store: &Store) -> Result<()> {
         }
     }
     store.prune_usage(now - Duration::days(KEEP_DAYS))
+}
+
+/// Cómo está cada app del portal, para que Control pueda avisar a su dueño:
+/// qué procesos no corren y cómo terminó la última publicación.
+pub fn health(store: &Store) -> Result<Vec<Value>> {
+    let mut apps = Vec::new();
+    for app in portal_apps(store)? {
+        let stopped: Vec<String> = containers(store, &app)?
+            .into_iter()
+            .filter(|(_, container)| !running(container))
+            .map(|(process, _)| process)
+            .collect();
+        let deploy = store.list_deploys(&app.id, 1)?.into_iter().next();
+        apps.push(json!({
+            "ref": format!("{}/{}", app.client_slug, app.slug),
+            "stopped": stopped,
+            "deploy": deploy.map(|d| json!({
+                "at": d.started_at.to_rfc3339(),
+                "status": d.status,
+            })),
+        }));
+    }
+    Ok(apps)
+}
+
+/// Las apps que alguien ve en el portal y que ya se publicaron alguna vez.
+fn portal_apps(store: &Store) -> Result<Vec<App>> {
+    let mut apps = Vec::new();
+    for app in store.list_apps()? {
+        if (store.client_is_tenant(&app.client_slug)? || store.portal_grant(&app.id)?.is_some())
+            && !store.list_deploys(&app.id, 1)?.is_empty()
+        {
+            apps.push(app);
+        }
+    }
+    Ok(apps)
+}
+
+fn running(container: &str) -> bool {
+    Command::new("docker")
+        .args(["inspect", "--format", "{{.State.Running}}", container])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
 }
 
 /// Última muestra y máximo de la semana de cada proceso de la app.
