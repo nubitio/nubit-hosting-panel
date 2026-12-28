@@ -68,6 +68,7 @@ fn dispatch(cfg: &Config, store: &Store, exe: &Path, cmd: &AgentCommand) -> Resu
     match cmd.kind.as_str() {
         "app.status" => Ok(Done::Now(portal::status(cfg, store, reference)?)),
         "app.logs" => Ok(Done::Now(portal::logs(
+            cfg,
             store,
             reference,
             cmd.payload["role"].as_str(),
@@ -75,7 +76,7 @@ fn dispatch(cfg: &Config, store: &Store, exe: &Path, cmd: &AgentCommand) -> Resu
         )?)),
         kind => {
             // El permiso se comprueba aquí y otra vez en el proceso que actúa.
-            let (app, keys) = portal::allowed(store, reference)?;
+            let access = portal::allowed(cfg, store, reference)?;
             let (action, stdin) = match kind {
                 "app.restart" => ("restart", None),
                 "app.rollback" => ("rollback", None),
@@ -83,14 +84,28 @@ fn dispatch(cfg: &Config, store: &Store, exe: &Path, cmd: &AgentCommand) -> Resu
                     let changes: portal::EnvChanges =
                         serde_json::from_value(cmd.payload["secretChanges"].clone())
                             .map_err(|_| eyre!("payload has no valid changes"))?;
-                    portal::check_changes(&changes, &keys)?;
+                    portal::check_changes(&changes, &access)?;
                     ("env", Some(serde_json::to_string(&changes)?))
+                }
+                "app.exec" => {
+                    let request = portal::Exec {
+                        role: cmd.payload["role"].as_str().map(String::from),
+                        command: cmd.payload["command"].as_str().unwrap_or_default().into(),
+                    };
+                    portal::check_command(&access, &request)?;
+                    ("exec", Some(serde_json::to_string(&request)?))
                 }
                 other => bail!("`{other}` is advertised but not implemented"),
             };
-            let args = ["app", "portal-run", &app.client_slug, &app.slug, action]
-                .map(String::from)
-                .to_vec();
+            let args = [
+                "app",
+                "portal-run",
+                &access.app.client_slug,
+                &access.app.slug,
+                action,
+            ]
+            .map(String::from)
+            .to_vec();
             Ok(Done::Later(ci_deploy::start_local(
                 exe,
                 args,

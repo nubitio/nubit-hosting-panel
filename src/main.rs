@@ -20,6 +20,7 @@ mod secrets;
 mod ssh;
 mod stack;
 mod store;
+mod tenant;
 mod tui;
 mod update;
 mod wp;
@@ -866,6 +867,12 @@ struct ClientCommand {
 
 #[derive(Subcommand)]
 enum ClientSubcommand {
+    /// Cliente externo: sus apps corren aisladas y las opera desde el portal
+    Tenant {
+        slug: String,
+        #[arg(long)]
+        off: bool,
+    },
     Add {
         slug: String,
         #[arg(long)]
@@ -955,7 +962,7 @@ enum AppSubcommand {
     PortalRun {
         client: String,
         app: String,
-        /// restart, rollback o env (los cambios llegan en JSON por stdin)
+        /// restart, rollback, env o exec (los datos llegan en JSON por stdin)
         action: String,
     },
     AliasDelete {
@@ -1391,9 +1398,31 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                 store.delete_client(&client.id)?;
                 println!("cliente eliminado: {}", slug);
             }
+            ClientSubcommand::Tenant { slug, off } => {
+                let client = find_client(store, &slug)?;
+                store.set_client_tenant(&client.id, !off)?;
+                println!(
+                    "{slug}: {}. Sus apps cambian en el próximo deploy.",
+                    if off {
+                        "ya no es cliente externo"
+                    } else {
+                        "cliente externo (apps aisladas, con consola en el portal)"
+                    }
+                );
+            }
             ClientSubcommand::List => {
                 for c in store.list_clients()? {
-                    println!("{}\t{}\t{}", c.slug, c.name, c.email.unwrap_or_default());
+                    let kind = if store.client_is_tenant(&c.slug)? {
+                        "externo"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "{}\t{}\t{}\t{kind}",
+                        c.slug,
+                        c.name,
+                        c.email.unwrap_or_default()
+                    );
                 }
             }
         },
@@ -1525,7 +1554,7 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                 action,
             } => {
                 let reference = format!("{client}/{app}");
-                let (target, _) = portal::allowed(store, &reference)?;
+                let target = portal::allowed(cfg, store, &reference)?.app;
                 let actor = ci_deploy::actor_from_env().unwrap_or_else(local_actor);
                 let options = |skip_tasks| deploy::Options {
                     actor: actor.clone(),
@@ -1541,6 +1570,12 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                         let changes: portal::EnvChanges =
                             serde_json::from_reader(std::io::stdin().lock())?;
                         portal::apply_env(cfg, store, &reference, &changes, &options(false))?;
+                    }
+                    "exec" => {
+                        let request: portal::Exec =
+                            serde_json::from_reader(std::io::stdin().lock())?;
+                        let code = portal::exec(cfg, store, &reference, &request)?;
+                        std::process::exit(code);
                     }
                     other => color_eyre::eyre::bail!("acción desconocida: {other}"),
                 }

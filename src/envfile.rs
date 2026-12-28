@@ -126,6 +126,17 @@ impl EnvFile {
             .collect()
     }
 
+    /// Los nombres definidos, sin repetir y ordenados.
+    pub fn keys(&self) -> std::collections::BTreeSet<&str> {
+        self.lines
+            .iter()
+            .filter_map(|line| match line {
+                Line::Var { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn get(&self, key: &str) -> Option<&str> {
         self.lines.iter().rev().find_map(|line| match line {
             Line::Var { key: k, value } if k == key => Some(value.as_str()),

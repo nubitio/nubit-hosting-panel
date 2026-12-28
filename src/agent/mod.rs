@@ -37,7 +37,7 @@ use self::{
     command::{AgentCommand, Executor, IspPaths, Profile},
     ispconfig::{DbDirectory, IspConfigConf},
 };
-use crate::{ci_deploy, config::Config, deploy::DeployLock, oidc, store::Store};
+use crate::{ci_deploy, config::Config, deploy::DeployLock, oidc, store::Store, tenant};
 
 pub const UNIT_NAME: &str = "hostingctl-agent";
 pub const ENV_FILE: &str = "/etc/hostingctl/agent.env";
@@ -144,6 +144,10 @@ pub fn run(cfg: &Config, store: &Store) -> Result<()> {
                 Err(e) => log(&format!("diario: no se pudo podar: {e}")),
             }
             last_prune = Some(Instant::now());
+        }
+
+        if let Err(e) = tenant::repair(cfg, store) {
+            log(&format!("redes de clientes: {e}"));
         }
 
         if let Err(e) = flush(store, &client) {
@@ -304,7 +308,9 @@ fn finish_deploys(store: &Store, deploys: &mut Vec<(AgentCommand, ci_deploy::Sta
             continue;
         };
         let (cmd, started) = deploys.remove(i);
-        let outcome = if finished.exit_code == 0 {
+        // En la consola el código de salida es del comando del cliente: se informa,
+        // no es un fallo de la plataforma.
+        let outcome = if finished.exit_code == 0 || cmd.kind == "app.exec" {
             Outcome::succeeded(finished.output())
         } else {
             Outcome {

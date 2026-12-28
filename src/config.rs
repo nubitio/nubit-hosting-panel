@@ -32,6 +32,9 @@ pub struct Config {
     /// Red Docker compartida con Caddy donde corren las apps desplegadas.
     #[serde(default = "default_wp_network")]
     pub deploy_network: String,
+    /// Se activa en memoria al desplegar la app de un cliente (`tenant`).
+    #[serde(skip)]
+    pub isolate: bool,
     /// Carpeta con los `.env` de cada app: `<dir>/<cliente>/<app>.env`.
     #[serde(default = "default_deploy_env_dir")]
     pub deploy_env_dir: PathBuf,
@@ -106,6 +109,7 @@ impl Config {
             db_servers: HashMap::new(),
             caddy_container: default_caddy_container(),
             deploy_network: default_wp_network(),
+            isolate: false,
             deploy_env_dir: default_deploy_env_dir(),
             deploy_keep_images: default_deploy_keep_images(),
             deploy_authorized_keys: default_deploy_authorized_keys(),
