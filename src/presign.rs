@@ -22,7 +22,10 @@ pub fn url(b: &Bucket, method: &str, key: &str, seconds: u32, now: DateTime<Utc>
         .unwrap_or(("https", b.endpoint));
     let host = host.trim_end_matches('/');
     let path = format!("/{}/{}", b.bucket, encode(key, true));
-    format!("{scheme}://{host}{}", sign(b, method, host, &path, seconds, now))
+    format!(
+        "{scheme}://{host}{}",
+        sign(b, method, host, &path, seconds, now)
+    )
 }
 
 fn sign(
