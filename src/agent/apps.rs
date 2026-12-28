@@ -11,7 +11,7 @@ use super::{
     command::{AgentCommand, COMMAND_VERSION, Executor, Outcome},
     journal, log,
 };
-use crate::{ci_deploy, config::Config, portal, services, store::Store};
+use crate::{ci_deploy, config::Config, domains, portal, services, store::Store};
 
 const DEFAULT_LOG_LINES: u64 = 200;
 
@@ -112,6 +112,12 @@ fn dispatch(cfg: &Config, store: &Store, exe: &Path, cmd: &AgentCommand) -> Resu
                     };
                     portal::check_restore(&access, store, &request)?;
                     ("restore", Some(serde_json::to_string(&request)?))
+                }
+                "app.domain.set" => {
+                    let change: domains::Change = serde_json::from_value(cmd.payload.clone())
+                        .map_err(|_| eyre!("payload has no domain"))?;
+                    portal::check_domain(&access, store, &change)?;
+                    ("domain", Some(serde_json::to_string(&change)?))
                 }
                 other => bail!("`{other}` is advertised but not implemented"),
             };

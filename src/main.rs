@@ -7,6 +7,7 @@ mod db;
 mod deploy;
 mod docker;
 mod doctor;
+mod domains;
 mod envfile;
 mod events;
 mod export;
@@ -1012,7 +1013,7 @@ enum AppSubcommand {
     PortalRun {
         client: String,
         app: String,
-        /// restart, rollback, env, exec, download o restore (los datos llegan por stdin)
+        /// restart, rollback, env, exec, download, restore o domain (los datos llegan por stdin)
         action: String,
     },
     AliasDelete {
@@ -1701,6 +1702,14 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                         portal::check_restore(&access, store, &request)?;
                         restore::restore(store, &access.app, &request.service, &request.at)?;
                         println!("✓ base restaurada; la anterior quedó guardada");
+                    }
+                    "domain" => {
+                        let change: domains::Change =
+                            serde_json::from_reader(std::io::stdin().lock())?;
+                        let access = portal::allowed(cfg, store, &reference)?;
+                        portal::check_domain(&access, store, &change)?;
+                        domains::apply(cfg, store, &access.app, &change)?;
+                        println!("✓ dominios actualizados");
                     }
                     other => color_eyre::eyre::bail!("acción desconocida: {other}"),
                 }
