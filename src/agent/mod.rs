@@ -165,8 +165,12 @@ pub fn run(cfg: &Config, store: &Store) -> Result<()> {
         }
 
         if last_inventory.is_none_or(|t| t.elapsed() >= INVENTORY_EVERY) {
-            match client.publish_inventory(&inventory::collect(settings.profile, isp_conf.as_ref()))
-            {
+            let mut report = inventory::collect(settings.profile, isp_conf.as_ref());
+            match usage::health(store) {
+                Ok(apps) => report["apps"] = serde_json::Value::Array(apps),
+                Err(e) => log(&format!("estado de las apps: {e}")),
+            }
+            match client.publish_inventory(&report) {
                 Ok(()) => last_inventory = Some(Instant::now()),
                 Err(e) => log(&format!("{e}")),
             }
