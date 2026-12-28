@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::{
     config::Config,
-    deploy, docker, envfile, secrets, services,
+    deploy, docker, envfile, restore, secrets, services,
     store::{App, RoleKind, Store},
     tenant, usage,
 };
@@ -44,6 +44,9 @@ pub struct Access {
 }
 
 /// Comando pedido desde la consola del portal.
+/// Respaldos que se ofrecen para restaurar.
+const RESTORE_POINTS: usize = 14;
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Exec {
@@ -160,6 +163,33 @@ pub fn check_download(access: &Access, store: &Store, kind: &str) -> Result<()> 
     Ok(())
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct Restore {
+    pub service: String,
+    /// La fecha de un respaldo, o `previous`.
+    pub at: String,
+}
+
+/// Solo el dueño de una app de cliente externo pisa sus datos.
+pub fn check_restore(access: &Access, store: &Store, request: &Restore) -> Result<()> {
+    check_download_access(access, store, &request.service)?;
+    if request.at != restore::PREVIOUS
+        && store
+            .app_backup(&access.app.id, &request.service, &request.at)?
+            .is_none()
+    {
+        bail!("ese respaldo no existe");
+    }
+    Ok(())
+}
+
+fn check_download_access(access: &Access, store: &Store, kind: &str) -> Result<()> {
+    if !access.tenant || store.app_service(&access.app.id, kind)?.is_none() {
+        bail!("esta app no tiene ese servicio en el portal");
+    }
+    Ok(())
+}
+
 pub fn check_command(access: &Access, request: &Exec) -> Result<()> {
     if !access.tenant {
         bail!("esta app no tiene consola en el portal");
@@ -225,12 +255,20 @@ pub fn status(cfg: &Config, store: &Store, reference: &str) -> Result<Value> {
         "services": store
             .app_services(&app.id)?
             .iter()
-            .map(|s| json!({
+            .map(|s| Ok(json!({
+                "restorePoints": store
+                    .app_backups(&app.id, &s.kind)?
+                    .into_iter()
+                    .filter(|(_, path, _)| path.is_file())
+                    .take(RESTORE_POINTS)
+                    .map(|(at, _, bytes)| json!({ "at": at, "bytes": bytes }))
+                    .collect::<Vec<_>>(),
+                "restoredAt": store.app_service_restored(&app.id, &s.kind)?,
                 "kind": s.kind,
                 "lastBackupAt": s.last_backup_at,
                 "lastBackupBytes": s.last_backup_bytes,
-            }))
-            .collect::<Vec<_>>(),
+            })))
+            .collect::<Result<Vec<_>>>()?,
         "downloads": access.tenant && services::downloads()?.is_some(),
     }))
 }

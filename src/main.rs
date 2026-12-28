@@ -16,6 +16,7 @@ mod offsite;
 mod oidc;
 mod portal;
 mod presign;
+mod restore;
 mod schedule;
 mod secrets;
 mod services;
@@ -1011,7 +1012,7 @@ enum AppSubcommand {
     PortalRun {
         client: String,
         app: String,
-        /// restart, rollback, env, exec o download (los datos llegan por stdin)
+        /// restart, rollback, env, exec, download o restore (los datos llegan por stdin)
         action: String,
     },
     AliasDelete {
@@ -1692,6 +1693,14 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                         portal::check_download(&access, store, kind.trim())?;
                         let link = services::download_link(cfg, store, &access.app, kind.trim())?;
                         println!("{link}");
+                    }
+                    "restore" => {
+                        let request: portal::Restore =
+                            serde_json::from_reader(std::io::stdin().lock())?;
+                        let access = portal::allowed(cfg, store, &reference)?;
+                        portal::check_restore(&access, store, &request)?;
+                        restore::restore(store, &access.app, &request.service, &request.at)?;
+                        println!("✓ base restaurada; la anterior quedó guardada");
                     }
                     other => color_eyre::eyre::bail!("acción desconocida: {other}"),
                 }

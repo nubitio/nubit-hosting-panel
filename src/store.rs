@@ -2,6 +2,7 @@ use chrono::{DateTime, Utc};
 use color_eyre::eyre::{Result, bail, eyre};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,6 +479,19 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX IF NOT EXISTS app_usage_by_app ON app_usage (app_id, at);
     "#,
+    // Dónde quedó cada respaldo, para poder restaurarlo.
+    r#"
+    CREATE TABLE IF NOT EXISTS app_backups (
+        app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,
+        path TEXT NOT NULL,
+        at TEXT NOT NULL,
+        bytes INTEGER NOT NULL,
+        PRIMARY KEY (app_id, kind, path)
+    );
+    "#,
+    // Para ofrecer deshacer la última restauración.
+    r#"ALTER TABLE app_services ADD COLUMN restored_at TEXT;"#,
 ];
 
 impl Store {
@@ -1756,6 +1770,60 @@ impl Store {
             params![app_id, kind, Utc::now().to_rfc3339(), bytes as i64],
         )?;
         Ok(())
+    }
+
+    pub fn set_app_service_restored(&self, app_id: &str, kind: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE app_services SET restored_at = ?3 WHERE app_id = ?1 AND kind = ?2",
+            params![app_id, kind, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn app_service_restored(&self, app_id: &str, kind: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT restored_at FROM app_services WHERE app_id = ?1 AND kind = ?2",
+            params![app_id, kind],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Anota un respaldo (uno por archivo: repetirlo el mismo día lo reemplaza).
+    pub fn put_app_backup(&self, app_id: &str, kind: &str, path: &Path, bytes: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO app_backups (app_id, kind, path, at, bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                app_id,
+                kind,
+                path.display().to_string(),
+                Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                bytes as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// `(fecha, archivo, bytes)`, del más nuevo al más viejo.
+    pub fn app_backups(&self, app_id: &str, kind: &str) -> Result<Vec<(String, PathBuf, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT at, path, bytes FROM app_backups WHERE app_id = ?1 AND kind = ?2 ORDER BY at DESC",
+        )?;
+        let rows = stmt.query_map(params![app_id, kind], |r| {
+            Ok((
+                r.get(0)?,
+                PathBuf::from(r.get::<_, String>(1)?),
+                r.get::<_, i64>(2)? as u64,
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn app_backup(&self, app_id: &str, kind: &str, at: &str) -> Result<Option<PathBuf>> {
+        Ok(self
+            .app_backups(app_id, kind)?
+            .into_iter()
+            .find(|(when, _, _)| when == at)
+            .map(|(_, path, _)| path))
     }
 
     pub fn delete_app_service(&self, app_id: &str, kind: &str) -> Result<bool> {

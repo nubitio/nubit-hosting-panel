@@ -102,6 +102,17 @@ fn dispatch(cfg: &Config, store: &Store, exe: &Path, cmd: &AgentCommand) -> Resu
                     portal::check_download(&access, store, kind)?;
                     ("download", Some(kind.to_string()))
                 }
+                "app.backup.restore" => {
+                    let request = portal::Restore {
+                        service: cmd.payload["service"]
+                            .as_str()
+                            .unwrap_or(services::POSTGRES)
+                            .into(),
+                        at: cmd.payload["at"].as_str().unwrap_or_default().into(),
+                    };
+                    portal::check_restore(&access, store, &request)?;
+                    ("restore", Some(serde_json::to_string(&request)?))
+                }
                 other => bail!("`{other}` is advertised but not implemented"),
             };
             let args = [
