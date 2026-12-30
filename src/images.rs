@@ -170,12 +170,18 @@ fn remove(image: &Image) -> Result<()> {
     if docker(&["image", "rm", &image.id]).is_ok() {
         return Ok(());
     }
+    // Quitar un nombre puede llevarse la imagen y los demás: lo que cuenta es
+    // que al final no quede.
+    let mut error = None;
     for reference in &image.refs {
-        docker(&["image", "rm", reference])?;
+        if let Err(e) = docker(&["image", "rm", reference]) {
+            error = Some(e);
+        }
     }
-    if docker(&["image", "inspect", &image.id]).is_ok() {
-        docker(&["image", "rm", &image.id])?;
+    if docker(&["image", "inspect", &image.id]).is_err() {
+        return Ok(());
     }
+    docker(&["image", "rm", &image.id]).map_err(|e| error.unwrap_or(e))?;
     Ok(())
 }
 
