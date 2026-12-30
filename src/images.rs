@@ -38,7 +38,8 @@ impl Image {
 }
 
 /// Las imágenes que se pueden borrar: sin contenedor, fuera del rollback de las
-/// apps y con más de `min_age` (una sin fecha se conserva).
+/// apps, sin una etiqueta `rollback-…` puesta a mano y con más de `min_age` (una
+/// sin fecha se conserva).
 pub fn select_unused<'a>(
     images: &'a [Image],
     used: &HashSet<String>,
@@ -49,8 +50,17 @@ pub fn select_unused<'a>(
     images
         .iter()
         .filter(|i| !used.contains(&i.id) && !kept.contains(&i.id))
+        .filter(|i| !i.refs.iter().any(|r| is_rollback_tag(r)))
         .filter(|i| i.created.is_some_and(|c| now - c >= min_age))
         .collect()
+}
+
+/// `repo:rollback-…`: alguien la dejó para volver atrás (p. ej. en un stack).
+fn is_rollback_tag(reference: &str) -> bool {
+    !reference.contains('@')
+        && reference
+            .rsplit_once(':')
+            .is_some_and(|(_, tag)| tag.starts_with("rollback"))
 }
 
 /// Todas las imágenes con nombre o huérfanas (no las capas intermedias).
@@ -247,6 +257,21 @@ fn docker(args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hand_tagged_rollback_images_are_kept() {
+        let now = Utc::now();
+        let mut kept = image("a", 30, now);
+        kept.refs = vec![
+            "ghcr.io/x/app:1.0".into(),
+            "ghcr.io/x/app:rollback-20261222".into(),
+        ];
+        let images = [kept, image("b", 30, now)];
+        let none = HashSet::new();
+        let selected = select_unused(&images, &none, &none, now, Duration::days(7));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, "b");
+    }
 
     #[test]
     fn listing_is_repeated_when_something_vanishes_midway() {
