@@ -325,10 +325,19 @@ fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
 fn containers_check() -> Check {
     let name = "Contenedores sanos";
     let mut bad = BTreeSet::new();
-    for filter in ["status=restarting", "health=unhealthy"] {
-        let out = Command::new("docker")
-            .args(["ps", "-a", "--filter", filter, "--format", "{{.Names}}"])
-            .output();
+    // El color que un deploy azul/verde dejó detenido conserva su "unhealthy":
+    // solo cuenta el de un contenedor que corre.
+    let queries: [&[&str]; 2] = [
+        &["status=restarting"],
+        &["health=unhealthy", "status=running"],
+    ];
+    for filters in queries {
+        let mut command = Command::new("docker");
+        command.args(["ps", "-a", "--format", "{{.Names}}"]);
+        for filter in filters {
+            command.args(["--filter", filter]);
+        }
+        let out = command.output();
         match out {
             Ok(o) if o.status.success() => bad.extend(
                 String::from_utf8_lossy(&o.stdout)
