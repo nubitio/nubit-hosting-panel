@@ -99,6 +99,14 @@ pub fn run(cfg: &Config, store: &Store) -> Result<Vec<Check>> {
         }
     }
 
+    if let Some(check) = service_backup_check(store)? {
+        checks.push(check);
+    }
+    checks.extend(disk_checks(&[Path::new("/"), &cfg.data_dir]));
+    checks.extend(memory_check());
+    if host.docker {
+        checks.push(containers_check());
+    }
     if let Some(check) = openbao_check(cfg) {
         checks.push(check);
     }
@@ -201,6 +209,140 @@ fn offsite_check(cfg: &Config) -> Option<Check> {
     } else {
         Check::ok(name, detail)
     })
+}
+
+// ── El servidor: respaldos, disco, memoria y contenedores ──────────────────
+
+/// Horas sin respaldo de una base a partir de las cuales cuenta como falla.
+const BACKUP_MAX_HOURS: i64 = 26;
+const DISK_MAX_PERCENT: u64 = 85;
+const MEMORY_MIN_AVAILABLE_PERCENT: u64 = 10;
+
+/// Bases registradas como servicio: el respaldo programado está activo y cada
+/// una tiene un respaldo de la última noche.
+fn service_backup_check(store: &Store) -> Result<Option<Check>> {
+    let mut total = 0;
+    let mut stale = Vec::new();
+    for app in store.list_apps()? {
+        for service in store.app_services(&app.id)? {
+            total += 1;
+            if is_stale(service.last_backup_at.as_deref(), Utc::now()) {
+                stale.push(format!(
+                    "{}/{} ({})",
+                    app.client_slug,
+                    app.slug,
+                    service.last_backup_at.as_deref().unwrap_or("nunca")
+                ));
+            }
+        }
+    }
+    if total == 0 {
+        return Ok(None);
+    }
+    let name = "Respaldo de bases";
+    let scheduled =
+        crate::schedule::job_status(&crate::schedule::SERVICE_BACKUP).is_ok_and(|s| s.enabled);
+    Ok(Some(if !scheduled {
+        Check::fail(
+            name,
+            "sin programar: hostingctl app service auto-backup enable",
+        )
+    } else if !stale.is_empty() {
+        Check::fail(
+            name,
+            format!("sin respaldo en {BACKUP_MAX_HOURS} h: {}", stale.join(", ")),
+        )
+    } else {
+        Check::ok(name, format!("{total} al día"))
+    }))
+}
+
+fn is_stale(last: Option<&str>, now: chrono::DateTime<Utc>) -> bool {
+    last.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .is_none_or(|at| now.signed_duration_since(at).num_hours() >= BACKUP_MAX_HOURS)
+}
+
+fn disk_checks(paths: &[&Path]) -> Vec<Check> {
+    let mut seen = BTreeSet::new();
+    paths
+        .iter()
+        .filter(|p| p.exists())
+        .filter_map(|p| {
+            let out = Command::new("df").arg("-Pk").arg(p).output().ok()?;
+            let (percent, mount) = parse_df(&String::from_utf8_lossy(&out.stdout))?;
+            seen.insert(mount.clone()).then(|| {
+                let name = format!("Disco {mount}");
+                let detail = format!("{percent}% usado");
+                if percent >= DISK_MAX_PERCENT {
+                    Check::fail(name, detail)
+                } else {
+                    Check::ok(name, detail)
+                }
+            })
+        })
+        .collect()
+}
+
+/// `df -Pk ruta` → (porcentaje usado, punto de montaje).
+fn parse_df(output: &str) -> Option<(u64, String)> {
+    let mut fields = output.lines().nth(1)?.split_whitespace();
+    let percent = fields.nth(4)?.strip_suffix('%')?.parse().ok()?;
+    Some((percent, fields.collect::<Vec<_>>().join(" ")))
+}
+
+/// Solo en Linux: en otros sistemas no hay `/proc/meminfo`.
+fn memory_check() -> Option<Check> {
+    let (available, total) = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
+    let percent = available * 100 / total;
+    let name = "Memoria del servidor";
+    let detail = format!(
+        "{percent}% disponible ({} de {} MB)",
+        available / 1024,
+        total / 1024
+    );
+    Some(if percent < MEMORY_MIN_AVAILABLE_PERCENT {
+        Check::fail(name, detail)
+    } else {
+        Check::ok(name, detail)
+    })
+}
+
+/// (`MemAvailable`, `MemTotal`) en kB.
+fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    };
+    Some((value("MemAvailable:")?, value("MemTotal:")?)).filter(|(_, total)| *total > 0)
+}
+
+/// Contenedores que no paran de reiniciarse o que su healthcheck da por malos.
+/// El contador de reinicios no sirve: los workers salen y vuelven a propósito.
+fn containers_check() -> Check {
+    let name = "Contenedores sanos";
+    let mut bad = BTreeSet::new();
+    for filter in ["status=restarting", "health=unhealthy"] {
+        let out = Command::new("docker")
+            .args(["ps", "-a", "--filter", filter, "--format", "{{.Names}}"])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => bad.extend(
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::to_string),
+            ),
+            _ => return Check::fail(name, "no se pudo preguntar a Docker"),
+        }
+    }
+    if bad.is_empty() {
+        Check::ok(name, "ninguno reiniciándose ni con healthcheck fallido")
+    } else {
+        Check::fail(name, bad.into_iter().collect::<Vec<_>>().join(", "))
+    }
 }
 
 // ── Sitios: DNS y certificados ─────────────────────────────────────────────
@@ -442,6 +584,28 @@ fn run_with_timeout(cmd: &mut Command, input: &[u8]) -> Result<String> {
         .map_err(|_| eyre!("no se pudo leer la salida de openssl"))
 }
 
+/// Cuánto se espera antes de repetir un doctor con fallas, y cuántas veces.
+const RETRY_EVERY: Duration = Duration::from_secs(60);
+const RETRIES: u32 = 3;
+
+/// Repite `run` mientras algo falle: recién arrancado el servidor, o en medio de
+/// un deploy, las bases tardan en contestar y no es una falla que avisar.
+pub fn until_settled(mut run: impl FnMut() -> Result<Vec<Check>>) -> Result<Vec<Check>> {
+    settle(&mut run, || std::thread::sleep(RETRY_EVERY))
+}
+
+fn settle(run: &mut dyn FnMut() -> Result<Vec<Check>>, wait: impl Fn()) -> Result<Vec<Check>> {
+    let mut checks = run()?;
+    for _ in 0..RETRIES {
+        if checks.iter().all(|c| c.ok) {
+            break;
+        }
+        wait();
+        checks = run()?;
+    }
+    Ok(checks)
+}
+
 /// Resumen del doctor para SigNoz. Con fallas es un error y nombra cada una,
 /// para que la alerta diga qué revisar sin entrar al servidor.
 pub fn report_event(checks: &[Check]) -> crate::events::Event {
@@ -585,6 +749,55 @@ fn caddy_import_check(cfg: &Config) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_and_memory_are_read() {
+        let df =
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100 91 9 91% /\n";
+        assert_eq!(parse_df(df), Some((91, "/".to_string())));
+        let mem = "MemTotal:  8000 kB\nMemFree: 10 kB\nMemAvailable:    2000 kB\n";
+        assert_eq!(parse_meminfo(mem), Some((2000, 8000)));
+    }
+
+    #[test]
+    fn a_backup_is_stale_after_a_missed_night() {
+        let now = Utc::now();
+        let at = |hours| (now - chrono::Duration::hours(hours)).to_rfc3339();
+        assert!(!is_stale(Some(&at(25)), now));
+        assert!(is_stale(Some(&at(27)), now));
+        assert!(is_stale(None, now));
+    }
+
+    #[test]
+    fn a_failure_is_reported_only_if_it_stays() {
+        let mut runs = 0;
+        let checks = settle(
+            &mut || {
+                runs += 1;
+                Ok(vec![if runs < 2 {
+                    Check::fail("db", "arrancando")
+                } else {
+                    Check::ok("db", "ok")
+                }])
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(checks[0].ok);
+        assert_eq!(runs, 2);
+
+        let mut runs = 0;
+        let checks = settle(
+            &mut || {
+                runs += 1;
+                Ok(vec![Check::fail("db", "caída")])
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(!checks[0].ok);
+        assert_eq!(runs, 1 + RETRIES);
+    }
 
     #[test]
     fn docker_and_caddy_are_only_checked_on_container_hosts() {

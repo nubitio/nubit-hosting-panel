@@ -16,6 +16,9 @@ use crate::{
 pub const EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const PEAK_DAYS: i64 = 7;
 const KEEP_DAYS: i64 = 30;
+/// Cerca del límite: tres muestras seguidas sobre esta parte de la memoria.
+const HIGH_MEMORY: f64 = 0.9;
+const HIGH_WINDOW_MINUTES: i64 = 20;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
@@ -71,7 +74,7 @@ pub fn sample(store: &Store) -> Result<()> {
 }
 
 /// Cómo está cada app del portal, para que Control pueda avisar a su dueño:
-/// qué procesos no corren y cómo terminó la última publicación.
+/// qué procesos no corren, cuáles están al borde de su memoria y cómo terminó la última publicación.
 pub fn health(store: &Store) -> Result<Vec<Value>> {
     let mut apps = Vec::new();
     for app in portal_apps(store)? {
@@ -84,6 +87,11 @@ pub fn health(store: &Store) -> Result<Vec<Value>> {
         apps.push(json!({
             "ref": format!("{}/{}", app.client_slug, app.slug),
             "stopped": stopped,
+            "memory_high": store.memory_above(
+                &app.id,
+                Utc::now() - Duration::minutes(HIGH_WINDOW_MINUTES),
+                HIGH_MEMORY,
+            )?,
             "deploy": deploy.map(|d| json!({
                 "at": d.started_at.to_rfc3339(),
                 "status": d.status,
