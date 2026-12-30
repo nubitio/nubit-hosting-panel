@@ -55,6 +55,21 @@ pub fn select_unused<'a>(
 
 /// Todas las imágenes con nombre o huérfanas (no las capas intermedias).
 pub fn list() -> Result<Vec<Image>> {
+    retry(list_once)
+}
+
+/// Un deploy puede borrar una imagen o un contenedor entre que se lista y se
+/// consulta: se vuelve a listar.
+fn retry<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 0..2 {
+        if let Ok(value) = read() {
+            return Ok(value);
+        }
+    }
+    read()
+}
+
+fn list_once() -> Result<Vec<Image>> {
     let ids = docker(&["image", "ls", "-q", "--no-trunc"])?;
     let mut unique: Vec<&str> = ids.lines().filter(|l| !l.is_empty()).collect();
     unique.sort_unstable();
@@ -102,6 +117,10 @@ fn parse_inspect_line(line: &str) -> Option<Image> {
 
 /// Ids de las imágenes de todos los contenedores, también los detenidos.
 pub fn used_by_containers() -> Result<HashSet<String>> {
+    retry(used_once)
+}
+
+fn used_once() -> Result<HashSet<String>> {
     let ids = docker(&["ps", "-aq", "--no-trunc"])?;
     if ids.trim().is_empty() {
         return Ok(HashSet::new());
@@ -222,6 +241,21 @@ fn docker(args: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_is_repeated_when_something_vanishes_midway() {
+        let mut calls = 0;
+        let value = retry(|| {
+            calls += 1;
+            if calls < 3 {
+                bail!("No such image")
+            } else {
+                Ok(calls)
+            }
+        });
+        assert_eq!(value.unwrap(), 3);
+        assert!(retry::<()>(|| bail!("Docker caído")).is_err());
+    }
 
     fn image(id: &str, days: i64, now: DateTime<Utc>) -> Image {
         Image {
