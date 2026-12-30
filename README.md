@@ -776,7 +776,7 @@ entonces cambia los archivos a referencias y borra su historial, que guardaba lo
 
 Las imágenes que no llegaron por un deploy (stacks que cambiaron de versión, descargas a mano, apps borradas, huérfanas)
 no las borra nadie. `image prune` muestra las que ningún contenedor usa (tampoco uno detenido), no están entre las de
-rollback de ninguna app y tienen más de `--days` días (7 por defecto); con `--apply` las borra, sin `-f`.
+rollback de ninguna app, no tienen una etiqueta `rollback…` puesta a mano y tienen más de `--days` días (7 por defecto); con `--apply` las borra, sin `-f`.
 
 ```sh
 hostingctl image prune                 # qué se borraría
