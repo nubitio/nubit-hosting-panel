@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Duration as Age, Utc};
 use color_eyre::eyre::{Context, Result, bail, eyre};
 use flate2::{Compression, write::GzEncoder};
 use rand::distr::{Alphanumeric, SampleString};
@@ -19,12 +19,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     config::Config,
-    envfile, presign,
+    envfile, presign, schedule,
     store::{App, AppService, Store},
     tenant,
 };
 
 pub const POSTGRES: &str = "postgres";
+/// Donde escribe el respaldo programado, una carpeta por día.
+pub const BACKUP_ROOT: &str = "/var/backups/hostingctl";
+/// Antes de que corran las copias fuera del servidor, que suelen ir a las 03:00.
+pub const BACKUP_SCHEDULE: &str = "*-*-* 02:30:00";
+pub const KEEP_DAYS: u32 = 14;
 const IMAGE: &str = "postgres:17-alpine";
 const MEMORY: &str = "512m";
 const TRAILER: &str = "PostgreSQL database dump complete";
@@ -226,6 +231,64 @@ pub fn backup_all(store: &Store, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Deja programado el respaldo de cada noche. `binary` es la ruta de hostingctl.
+pub fn schedule_backups(binary: &str, root: &Path, schedule: &str, keep_days: u32) -> Result<()> {
+    let root = root
+        .to_str()
+        .filter(|r| r.starts_with('/') && !r.chars().any(|c| c.is_whitespace() || c == '%'))
+        .ok_or_else(|| eyre!("la carpeta debe ser una ruta absoluta sin espacios ni %"))?;
+    if binary.chars().any(char::is_whitespace) {
+        bail!("la ruta del binario no puede tener espacios: {binary}");
+    }
+    schedule::install_job(
+        &schedule::SERVICE_BACKUP,
+        schedule,
+        &format!("{binary} app service backup --root {root} --keep-days {keep_days}"),
+    )
+}
+
+/// Respalda en la carpeta de hoy bajo `root` y borra los respaldos propios que
+/// pasaron de `keep_days`. La carpeta puede ser compartida: solo borra archivos
+/// que hostingctl anotó.
+pub fn backup_daily(store: &Store, root: &Path, keep_days: u32) -> Result<()> {
+    let dir = root.join(Utc::now().format("%Y%m%d").to_string());
+    if !dir.exists() {
+        envfile::create_private_dir(&dir)?;
+    }
+    let result = backup_all(store, &dir);
+    // Sin un respaldo nuevo no se borra ninguno viejo.
+    if result.is_ok() {
+        prune_backups(store, root, keep_days, Utc::now())?;
+    }
+    result
+}
+
+fn prune_backups(store: &Store, root: &Path, keep_days: u32, now: DateTime<Utc>) -> Result<()> {
+    let root = root.canonicalize()?;
+    let oldest = now - Age::days(i64::from(keep_days.max(1)));
+    for app in store.list_apps()? {
+        for service in store.app_services(&app.id)? {
+            for (at, path, _) in store.app_backups(&app.id, &service.kind)? {
+                let expired = DateTime::parse_from_rfc3339(&at).is_ok_and(|at| at < oldest);
+                if !expired || !path.starts_with(&root) {
+                    continue;
+                }
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).wrap_err_with(|| format!("borrando {path:?}")),
+                }
+                store.delete_app_backup(&app.id, &service.kind, &path)?;
+                // Falla si quedan otros archivos: la carpeta se conserva.
+                if let Some(dir) = path.parent().filter(|d| *d != root) {
+                    let _ = fs::remove_dir(dir);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Bucket de descargas. Sus claves solo alcanzan ese bucket, donde los objetos
 /// vencen solos.
 #[derive(Serialize, Deserialize)]
@@ -300,4 +363,47 @@ pub fn download_link(cfg: &Config, store: &Store, app: &App, kind: &str) -> Resu
     })();
     let _ = fs::remove_file(&path);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pruning_removes_only_expired_files_it_wrote_under_the_root() {
+        let base = std::env::temp_dir().join(format!("hostingctl-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (root, elsewhere) = (base.join("daily"), base.join("manual"));
+        fs::create_dir_all(root.join("20260101")).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        let root = root.canonicalize().unwrap();
+        let mine = root.join("20260101/a_b.postgres.sql.gz");
+        let foreign = root.join("20260101/other.sql.gz");
+        let outside = elsewhere.canonicalize().unwrap().join("a_b.sql.gz");
+        for file in [&mine, &foreign, &outside] {
+            fs::write(file, "x").unwrap();
+        }
+
+        let store = Store::open(&base.join("db.sqlite3")).unwrap();
+        store.add_client("a", "A", None).unwrap();
+        let app = store.add_app("a", "b", "b.example.com", "b:80").unwrap();
+        store
+            .put_app_service(&app.id, POSTGRES, "b-postgres", None)
+            .unwrap();
+        store.put_app_backup(&app.id, POSTGRES, &mine, 1).unwrap();
+        store
+            .put_app_backup(&app.id, POSTGRES, &outside, 1)
+            .unwrap();
+
+        prune_backups(&store, &root, 14, Utc::now()).unwrap();
+        assert!(mine.exists(), "todavía no vence");
+
+        prune_backups(&store, &root, 14, Utc::now() + Age::days(15)).unwrap();
+        assert!(!mine.exists());
+        assert!(foreign.exists() && outside.exists());
+        let left = store.app_backups(&app.id, POSTGRES).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].1, outside);
+        fs::remove_dir_all(&base).unwrap();
+    }
 }

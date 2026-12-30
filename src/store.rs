@@ -1853,6 +1853,14 @@ impl Store {
             .map(|(_, path, _)| path))
     }
 
+    pub fn delete_app_backup(&self, app_id: &str, kind: &str, path: &Path) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM app_backups WHERE app_id = ?1 AND kind = ?2 AND path = ?3",
+            params![app_id, kind, path.display().to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_app_service(&self, app_id: &str, kind: &str) -> Result<bool> {
         Ok(self.conn.execute(
             "DELETE FROM app_services WHERE app_id = ?1 AND kind = ?2",
@@ -1886,6 +1894,25 @@ impl Store {
         self.conn
             .execute("DELETE FROM app_usage WHERE at < ?1", [before.to_rfc3339()])?;
         Ok(())
+    }
+
+    /// Procesos cuyas muestras desde `since` (tres o más) pasan todas de
+    /// `ratio` de su límite de memoria.
+    pub fn memory_above(
+        &self,
+        app_id: &str,
+        since: DateTime<Utc>,
+        ratio: f64,
+    ) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT process FROM app_usage
+             WHERE app_id = ?1 AND at >= ?2 AND memory_limit > 0
+             GROUP BY process
+             HAVING COUNT(*) >= 3 AND MIN(memory * 1.0 / memory_limit) >= ?3
+             ORDER BY process",
+        )?;
+        let rows = stmt.query_map(params![app_id, since.to_rfc3339(), ratio], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Por proceso: su última muestra y la memoria máxima desde `since`.

@@ -541,8 +541,17 @@ hostingctl deploy run acme shop <ref>  # las apps ya desplegadas cambian en su p
 hostingctl app service add acme shop                      # postgres propio; llena DATABASE_URL
 hostingctl app service adopt acme shop shop-postgres-1    # uno que ya corre: no se toca
 hostingctl app service list
-hostingctl app service backup --dir /opt/backups/daily/$(date -u +%Y%m%d)   # todos; va en el respaldo diario
+hostingctl app service auto-backup status                 # el de cada noche
+hostingctl app service backup --dir /ruta                 # uno ahora, de todas
 ```
+
+El primer `add` o `adopt` programa el respaldo de cada noche (02:30) en `/var/backups/hostingctl/<día>/`, con 14 días de
+retención. `auto-backup enable --root <carpeta>` lo cambia: apúntalo a la carpeta que sale fuera del servidor (puede ser
+compartida, solo borra sus propios archivos) o agrega la de fábrica a `hostingctl backup`.
+
+`hostingctl doctor` falla si una base lleva más de 26 h sin respaldo, el disco pasa del 85 %, queda menos del 10 % de
+memoria o un contenedor no para de reiniciarse o tiene el healthcheck fallido. El del timer diario repite hasta tres
+veces, cada minuto, antes de avisar.
 
 Para que el dueño descargue una copia desde el portal hace falta un bucket aparte, con una clave que solo pueda
 `PutObject` y `GetObject` ahí y una regla que borre los objetos al día siguiente:

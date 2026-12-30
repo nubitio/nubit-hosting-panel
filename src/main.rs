@@ -934,8 +934,19 @@ enum ServiceSubcommand {
     },
     /// Respaldar todos los servicios registrados
     Backup {
+        /// Carpeta donde dejar los archivos
+        #[arg(long, required_unless_present = "root", conflicts_with = "root")]
+        dir: Option<PathBuf>,
+        /// Carpeta raíz: escribe en la de hoy y borra los propios que vencieron
         #[arg(long)]
-        dir: PathBuf,
+        root: Option<PathBuf>,
+        #[arg(long, default_value_t = services::KEEP_DAYS)]
+        keep_days: u32,
+    },
+    /// El respaldo de cada noche (lo activa solo el primer `add` o `adopt`)
+    AutoBackup {
+        #[command(subcommand)]
+        command: ServiceAutoBackupSubcommand,
     },
     /// Bucket desde el que se descargan los respaldos; la clave secreta se lee
     /// oculta o por stdin
@@ -949,6 +960,21 @@ enum ServiceSubcommand {
         #[arg(long)]
         access_key: String,
     },
+}
+
+#[derive(Subcommand)]
+enum ServiceAutoBackupSubcommand {
+    /// Instalar el timer, o cambiar su carpeta, horario y retención
+    Enable {
+        #[arg(long, default_value = services::BACKUP_ROOT)]
+        root: PathBuf,
+        #[arg(long, default_value = services::BACKUP_SCHEDULE)]
+        schedule: String,
+        #[arg(long, default_value_t = services::KEEP_DAYS)]
+        keep_days: u32,
+    },
+    Disable,
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -1407,10 +1433,19 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
             report,
             command: None,
         } => {
-            let mut checks = doctor::run(cfg, store)?;
-            if !no_sites {
-                checks.extend(doctor::sites(store)?);
-            }
+            let run = || -> Result<_> {
+                let mut checks = doctor::run(cfg, store)?;
+                if !no_sites {
+                    checks.extend(doctor::sites(store)?);
+                }
+                Ok(checks)
+            };
+            // El del timer espera antes de dar la alarma.
+            let checks = if report {
+                doctor::until_settled(run)?
+            } else {
+                run()?
+            };
             if report {
                 events::emit(&doctor::report_event(&checks));
             }
@@ -1601,6 +1636,7 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                     let target = find_app(store, &client, &app)?;
                     let name = services::create_postgres(cfg, store, &target, &env_key)?;
                     println!("{name} creado; {env_key} se aplica en el próximo deploy");
+                    ensure_backups_scheduled();
                 }
                 ServiceSubcommand::Adopt {
                     client,
@@ -1610,6 +1646,7 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                     let target = find_app(store, &client, &app)?;
                     services::adopt_postgres(store, &target, &container)?;
                     println!("{container} registrado para {client}/{app}");
+                    ensure_backups_scheduled();
                 }
                 ServiceSubcommand::List => {
                     for app in store.list_apps()? {
@@ -1633,7 +1670,51 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                         println!("{client}/{app} no tiene servicios registrados");
                     }
                 }
-                ServiceSubcommand::Backup { dir } => services::backup_all(store, &dir)?,
+                ServiceSubcommand::Backup {
+                    dir,
+                    root,
+                    keep_days,
+                } => match (dir, root) {
+                    (_, Some(root)) => services::backup_daily(store, &root, keep_days)?,
+                    (Some(dir), None) => services::backup_all(store, &dir)?,
+                    (None, None) => bail!("indica --dir o --root"),
+                },
+                ServiceSubcommand::AutoBackup { command } => match command {
+                    ServiceAutoBackupSubcommand::Enable {
+                        root,
+                        schedule,
+                        keep_days,
+                    } => {
+                        services::schedule_backups(
+                            &current_binary(None)?,
+                            &root,
+                            &schedule,
+                            keep_days,
+                        )?;
+                        println!(
+                            "✓ respaldo de bases activado ({schedule}) en {}",
+                            root.display()
+                        );
+                    }
+                    ServiceAutoBackupSubcommand::Disable => {
+                        schedule::uninstall_job(&schedule::SERVICE_BACKUP)?;
+                        println!("✓ respaldo de bases desactivado");
+                    }
+                    ServiceAutoBackupSubcommand::Status => {
+                        let s = schedule::job_status(&schedule::SERVICE_BACKUP)?;
+                        println!("enabled: {}", s.enabled);
+                        println!(
+                            "last:    {}{}",
+                            s.last_run.unwrap_or_else(|| "never".to_string()),
+                            s.last_result.map(|r| format!(" ({r})")).unwrap_or_default()
+                        );
+                        println!(
+                            "next:    {}",
+                            s.next_run.unwrap_or_else(|| "unknown".to_string())
+                        );
+                        println!("logs:    journalctl -u hostingctl-service-backup.service");
+                    }
+                },
                 ServiceSubcommand::Downloads {
                     endpoint,
                     region,
@@ -3622,6 +3703,32 @@ fn env_apply(cfg: &Config, store: &Store, app: &HostingApp, skip_tasks: bool) ->
 
 /// Quién actúa por una clave de operación (`ssh-ops:<clave>`); vacío en local.
 static OPS_ACTOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// La primera base registrada deja programado su respaldo: que nadie dependa de
+/// acordarse.
+fn ensure_backups_scheduled() {
+    if schedule::job_status(&schedule::SERVICE_BACKUP).is_ok_and(|s| s.enabled) {
+        return;
+    }
+    let installed = current_binary(None).and_then(|binary| {
+        services::schedule_backups(
+            &binary,
+            std::path::Path::new(services::BACKUP_ROOT),
+            services::BACKUP_SCHEDULE,
+            services::KEEP_DAYS,
+        )
+    });
+    match installed {
+        Ok(()) => println!(
+            "respaldo de cada noche activado en {}",
+            services::BACKUP_ROOT
+        ),
+        Err(e) => eprintln!(
+            "AVISO: no se pudo programar el respaldo ({e:#}); \
+             usa hostingctl app service auto-backup enable"
+        ),
+    }
+}
 
 /// Lo que una clave `ops` puede pedir por SSH. Nada que imprima un secreto
 /// (`env get`, `--reveal`, `stack secret get`), nada que abra una shell, un

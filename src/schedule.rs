@@ -63,6 +63,13 @@ pub const IMAGE_PRUNE: Job = Job {
     service_extra: "",
 };
 
+pub const SERVICE_BACKUP: Job = Job {
+    name: "hostingctl-service-backup",
+    description: "App database backups",
+    randomized_delay_secs: 300,
+    service_extra: "",
+};
+
 impl Job {
     fn service_path(&self) -> String {
         format!("/etc/systemd/system/{}.service", self.name)
