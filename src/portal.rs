@@ -377,8 +377,19 @@ pub fn apply_env(
 ) -> Result<()> {
     let access = allowed(cfg, store, reference)?;
     check_changes(changes, &access)?;
-    let app = access.app;
-    let path = deploy::app_env_file(cfg, &app);
+    save_and_redeploy(cfg, store, &access.app, changes, opts)
+}
+
+/// Lo que comparten el portal y el admin de Control una vez comprobados los
+/// cambios: guardar, desplegar y, si no arranca, dejar el archivo como estaba.
+pub(crate) fn save_and_redeploy(
+    cfg: &Config,
+    store: &Store,
+    app: &App,
+    changes: &EnvChanges,
+    opts: &deploy::Options,
+) -> Result<()> {
+    let path = deploy::app_env_file(cfg, app);
     let previous = envfile::load(&path)?;
     let mut next = previous.clone();
     for (key, value) in &changes.set {

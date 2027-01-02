@@ -1,3 +1,4 @@
+mod admin;
 mod agent;
 mod backup;
 mod caddy;
@@ -878,6 +879,12 @@ enum ClientSubcommand {
         #[arg(long)]
         off: bool,
     },
+    /// Cliente propio: el admin de nubit-control ve y cambia las variables de sus apps (secretos solo por referencia a OpenBao)
+    Admin {
+        slug: String,
+        #[arg(long)]
+        off: bool,
+    },
     Add {
         slug: String,
         #[arg(long)]
@@ -1039,7 +1046,7 @@ enum AppSubcommand {
     PortalRun {
         client: String,
         app: String,
-        /// restart, rollback, env, exec, download, restore o domain (los datos llegan por stdin)
+        /// restart, rollback, env, exec, download, restore, domain o admin-env (los datos llegan por stdin)
         action: String,
     },
     AliasDelete {
@@ -1496,10 +1503,27 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                     }
                 );
             }
+            ClientSubcommand::Admin { slug, off } => {
+                let client = find_client(store, &slug)?;
+                if !off && store.client_is_tenant(&client.slug)? {
+                    bail!("{slug} es un cliente externo: sus apps las opera él desde el portal");
+                }
+                store.set_client_admin(&client.id, !off)?;
+                println!(
+                    "{slug}: {}.",
+                    if off {
+                        "sus apps ya no se administran desde Control"
+                    } else {
+                        "el admin de Control ve y cambia las variables de sus apps"
+                    }
+                );
+            }
             ClientSubcommand::List => {
                 for c in store.list_clients()? {
                     let kind = if store.client_is_tenant(&c.slug)? {
                         "externo"
+                    } else if store.client_is_admin(&c.slug)? {
+                        "admin"
                     } else {
                         ""
                     };
@@ -1745,18 +1769,25 @@ fn run_command(cfg: &Config, store: &Store, command: Command) -> Result<()> {
                 action,
             } => {
                 let reference = format!("{client}/{app}");
-                let target = portal::allowed(cfg, store, &reference)?.app;
                 let actor = ci_deploy::actor_from_env().unwrap_or_else(local_actor);
                 let options = |skip_tasks| deploy::Options {
                     actor: actor.clone(),
                     registry: None,
                     skip_tasks,
                 };
+                let portal_app =
+                    || Ok::<_, color_eyre::Report>(portal::allowed(cfg, store, &reference)?.app);
                 match action.as_str() {
-                    "restart" => deploy::redeploy(cfg, store, &target.id, &options(false))?,
+                    // Lo del admin de Control tiene su propio permiso (`client admin`).
+                    "admin-env" => {
+                        let changes: portal::EnvChanges =
+                            serde_json::from_reader(std::io::stdin().lock())?;
+                        admin::apply_env(cfg, store, &reference, &changes, &options(false))?;
+                    }
+                    "restart" => deploy::redeploy(cfg, store, &portal_app()?.id, &options(false))?,
                     // Sin tareas: las migraciones de la versión anterior no deben
                     // correr sobre una base ya migrada.
-                    "rollback" => deploy::rollback(cfg, store, &target.id, &options(true))?,
+                    "rollback" => deploy::rollback(cfg, store, &portal_app()?.id, &options(true))?,
                     "env" => {
                         let changes: portal::EnvChanges =
                             serde_json::from_reader(std::io::stdin().lock())?;
@@ -4856,6 +4887,8 @@ mod tests {
             "doctor auto disable",
             "auto-update disable",
             "deploy key-list",
+            "client admin nubit",
+            "client tenant acme",
             "deploy key-add x --public-key k --ops",
             "db backup-list",
             "tui",

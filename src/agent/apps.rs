@@ -1,6 +1,7 @@
-//! Comandos `app.*` del portal. Las lecturas responden en la vuelta; reiniciar,
-//! volver atrás y cambiar variables corren en un proceso aparte, como un
-//! deploy, para que el agente siga atendiendo.
+//! Comandos `app.*` del portal y `app.admin.*` del admin de Control. Las
+//! lecturas responden en la vuelta; reiniciar, volver atrás y cambiar variables
+//! corren en un proceso aparte, como un deploy, para que el agente siga
+//! atendiendo.
 
 use std::path::Path;
 
@@ -11,7 +12,7 @@ use super::{
     command::{AgentCommand, COMMAND_VERSION, Executor, Outcome},
     journal, log,
 };
-use crate::{ci_deploy, config::Config, domains, portal, services, store::Store};
+use crate::{admin, ci_deploy, config::Config, domains, portal, services, store::Store};
 
 const DEFAULT_LOG_LINES: u64 = 200;
 
@@ -62,10 +63,37 @@ fn dispatch(cfg: &Config, store: &Store, exe: &Path, cmd: &AgentCommand) -> Resu
     if cmd.version != COMMAND_VERSION {
         bail!("command version {} is not supported", cmd.version);
     }
+    if cmd.kind == "app.admin.list" {
+        return Ok(Done::Now(admin::list(store)?));
+    }
     let reference = cmd.payload["app"]
         .as_str()
         .ok_or_else(|| eyre!("payload has no app"))?;
     match cmd.kind.as_str() {
+        "app.admin.env" => Ok(Done::Now(admin::env(cfg, store, reference)?)),
+        "app.admin.env.set" => {
+            // El permiso y los cambios se comprueban aquí y otra vez en el proceso que actúa.
+            let changes: portal::EnvChanges =
+                serde_json::from_value(cmd.payload["secretChanges"].clone())
+                    .map_err(|_| eyre!("payload has no valid changes"))?;
+            let app = admin::check(cfg, store, reference, &changes)?;
+            let args = [
+                "app",
+                "portal-run",
+                &app.client_slug,
+                &app.slug,
+                "admin-env",
+            ]
+            .map(String::from)
+            .to_vec();
+            Ok(Done::Later(ci_deploy::start_local(
+                exe,
+                args,
+                Some(serde_json::to_string(&changes)?),
+                actor(&cmd.payload, "admin"),
+                format!("variables de {reference} desde el admin"),
+            )?))
+        }
         "app.status" => Ok(Done::Now(portal::status(cfg, store, reference)?)),
         "app.logs" => Ok(Done::Now(portal::logs(
             cfg,
@@ -134,24 +162,27 @@ fn dispatch(cfg: &Config, store: &Store, exe: &Path, cmd: &AgentCommand) -> Resu
                 exe,
                 args,
                 stdin,
-                actor(&cmd.payload),
+                actor(&cmd.payload, "portal"),
                 format!("{action} de {reference}"),
             )?))
         }
     }
 }
 
-/// Quién lo pidió en el portal (`portal:<id de cliente>`), para el historial.
-fn actor(payload: &Value) -> String {
+/// Quién lo pidió (`portal:<id de cliente>` o `admin:<id de usuario>`), para el
+/// historial. Cada familia de comandos solo admite su propio prefijo.
+fn actor(payload: &Value, origin: &str) -> String {
     payload["actor"]
         .as_str()
         .filter(|a| {
-            a.strip_prefix("portal:").is_some_and(|id| {
-                !id.is_empty() && id.len() <= 20 && id.chars().all(|c| c.is_ascii_digit())
+            a.split_once(':').is_some_and(|(prefix, id)| {
+                prefix == origin
+                    && !id.is_empty()
+                    && id.len() <= 20
+                    && id.chars().all(|c| c.is_ascii_digit())
             })
         })
-        .unwrap_or("portal:0")
-        .to_string()
+        .map_or_else(|| format!("{origin}:0"), String::from)
 }
 
 #[cfg(test)]
@@ -163,6 +194,8 @@ mod tests {
     fn only_portal_commands_of_the_profile_are_taken() {
         let containers = Executor::containers();
         assert!(handles(&containers, "app.status"));
+        assert!(handles(&containers, "app.admin.list"));
+        assert!(handles(&containers, "app.admin.env.set"));
         assert!(!handles(&containers, "app.deploy"));
         assert!(!handles(&containers, "app.delete"));
         assert!(!handles(&containers, "system.ping"));
@@ -170,8 +203,14 @@ mod tests {
 
     #[test]
     fn the_actor_is_only_a_portal_customer() {
-        assert_eq!(actor(&json!({ "actor": "portal:12" })), "portal:12");
-        assert_eq!(actor(&json!({ "actor": "oidc:x" })), "portal:0");
-        assert_eq!(actor(&json!({})), "portal:0");
+        assert_eq!(
+            actor(&json!({ "actor": "portal:12" }), "portal"),
+            "portal:12"
+        );
+        assert_eq!(actor(&json!({ "actor": "oidc:x" }), "portal"), "portal:0");
+        assert_eq!(actor(&json!({}), "portal"), "portal:0");
+        assert_eq!(actor(&json!({ "actor": "admin:3" }), "admin"), "admin:3");
+        assert_eq!(actor(&json!({ "actor": "portal:12" }), "admin"), "admin:0");
+        assert_eq!(actor(&json!({ "actor": "admin:3" }), "portal"), "portal:0");
     }
 }
