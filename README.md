@@ -595,8 +595,11 @@ hostingctl client admin nubit          # --off para quitarlo; `client list` lo m
   servidor pueda leer los dos.
 - Antes de guardar, el servidor lee la referencia de OpenBao con su identidad. Si no puede (no existe, sin permiso u
   OpenBao no responde), no cambia nada: la copia local no cuenta.
-- Un valor en texto se acepta si su nombre no parece un secreto y no es una URL con contraseña. Una variable que ya es
+- Un valor en texto se acepta si su nombre no parece un secreto, no es una URL con contraseña y no tiene forma de
+  credencial (una cabecera `Authorization=…`, `Bearer …`, una llave PEM o un token largo). Una variable que ya es
   referencia no se pisa con texto: se cambia en OpenBao, se apunta a otra referencia o se quita.
+- Con la misma regla se decide qué valores viajan a Control al listar: uno con forma de credencial no sale del
+  servidor aunque su nombre no lo delate (`OTEL_EXPORTER_OTLP_HEADERS`). Lo mismo vale para el portal del cliente.
 - Las variables que llena hostingctl (la base de un servicio de la app) no se cambian desde Control.
 - Cada cambio despliega la imagen actual; si no arranca, se restauran las variables anteriores. Queda en el historial de
   deploys con `admin:<usuario de Control>`.
