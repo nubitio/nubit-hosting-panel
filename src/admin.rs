@@ -78,7 +78,9 @@ fn provided(store: &Store, app: &App) -> Result<Vec<String>> {
 fn variable(key: &str, value: Option<&str>, locked: bool) -> Value {
     let value = value.filter(|v| !v.is_empty());
     let reference = value.filter(|v| secrets::is_ref(v));
-    let hidden = reference.is_some() || envfile::is_secret(key, value.unwrap_or_default());
+    let hidden = reference.is_some()
+        || envfile::is_secret(key, value.unwrap_or_default())
+        || value.is_some_and(envfile::value_looks_secret);
     json!({
         "key": key,
         "set": value.is_some(),
@@ -135,7 +137,9 @@ pub fn check_changes(
                         "{key} está en OpenBao: cambia el valor allá, apunta a otra referencia o quítala"
                     );
                 }
-                if !value.is_empty() && envfile::is_secret(key, value) {
+                if !value.is_empty()
+                    && (envfile::is_secret(key, value) || envfile::value_looks_secret(value))
+                {
                     bail!("{key}: un secreto se guarda en OpenBao; aquí va solo su referencia");
                 }
             }
@@ -255,6 +259,21 @@ mod tests {
         assert!(check(&url).is_err());
         // Vaciar un nombre que parece secreto no trae ningún secreto.
         assert!(check(&changes(&[("GEMINI_API_KEY", "")], &[])).is_ok());
+    }
+
+    #[test]
+    fn a_credential_under_an_innocent_name_is_neither_shown_nor_accepted() {
+        let header = format!("Authorization=Bearer%20{}", "0123456789abcdef".repeat(4));
+        let listed = variable("OTEL_EXPORTER_OTLP_HEADERS", Some(&header), false);
+        assert_eq!(listed["hidden"], true);
+        assert_eq!(listed["value"], Value::Null);
+        assert_eq!(listed["set"], true);
+        assert!(check(&changes(&[("OTEL_EXPORTER_OTLP_HEADERS", &header)], &[])).is_err());
+        let endpoint = changes(
+            &[("OTEL_EXPORTER_OTLP_ENDPOINT", "https://ingest.example.test")],
+            &[],
+        );
+        assert!(check(&endpoint).is_ok());
     }
 
     #[test]

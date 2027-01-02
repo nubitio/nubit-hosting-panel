@@ -368,6 +368,48 @@ pub fn is_secret(key: &str, value: &str) -> bool {
     SECRET_HINTS.iter().any(|h| upper.contains(h)) || url_password_span(value).is_some()
 }
 
+/// Si el valor, por su forma, es una credencial aunque el nombre no lo diga:
+/// una cabecera de autorización, una llave PEM o un token largo (hex, base64,
+/// JWT, UUID). Es la regla de lo que sale del servidor hacia Control: ahí un
+/// valor oculto de más no cuesta nada y uno mostrado de más es una fuga.
+pub fn value_looks_secret(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("authorization") || lower.contains("-----begin") {
+        return true;
+    }
+    if ["bearer", "basic"]
+        .iter()
+        .any(|scheme| carries_credential(&lower, scheme))
+    {
+        return true;
+    }
+    value
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')))
+        .any(token_like)
+}
+
+/// `bearer <algo>` o `basic <algo>` (también con `%20`): un esquema de
+/// autorización seguido de su credencial.
+fn carries_credential(lower: &str, scheme: &str) -> bool {
+    lower.match_indices(scheme).any(|(at, _)| {
+        let rest = &lower[at + scheme.len()..];
+        let rest = rest.strip_prefix("%20").or_else(|| rest.strip_prefix(' '));
+        rest.is_some_and(|r| {
+            r.bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || b"._~+/=-".contains(b))
+                .count()
+                >= 8
+        })
+    })
+}
+
+/// Un tramo largo y con varios dígitos: un token, no un nombre ni una ruta.
+fn token_like(run: &str) -> bool {
+    run.len() >= 32
+        && run.bytes().filter(u8::is_ascii_digit).count() >= 4
+        && run.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
 /// El valor para mostrar sin revelar secretos. En una URL con credenciales se
 /// oculta solo la contraseña, así se sigue viendo a qué host apunta.
 pub fn masked(key: &str, value: &str) -> String {
@@ -1044,6 +1086,42 @@ pub fn merge(current: &EnvFile, incoming: &EnvFile, replace: bool) -> Result<Env
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_shaped_like_a_credential_is_a_secret_whatever_its_name() {
+        let hex = "0123456789abcdef".repeat(4);
+        for value in [
+            format!("Authorization=Bearer%20{hex}"),
+            format!("x-api-key={hex}"),
+            "Bearer abcdefgh12345678".to_string(),
+            "Basic dXNlcjpwYXNzd29yZA==".to_string(),
+            "-----BEGIN PRIVATE KEY-----".to_string(),
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0".to_string(),
+            "3f2b8c1e-9d4a-4e7b-8c6f-1a2b3c4d5e6f".to_string(),
+            "ewogICJ0eXBlIjogInNlcnZpY2VfYWNjb3VudCIsCiAgInByb2plY3RfaWQiOiAi".to_string(),
+        ] {
+            assert!(value_looks_secret(&value), "{value}");
+        }
+    }
+
+    #[test]
+    fn ordinary_settings_are_not_taken_for_credentials() {
+        for value in [
+            "prod",
+            "https://ingest.example.test",
+            "deployment.environment=production,openinference.project.name=nubit-inbox",
+            "/opt/hosting/data/nubit/inbox/attachments/of/the/application",
+            "Nubit Inbox <noreply@inbox.example.test>",
+            "ghcr.io/nubitio/nubit-inbox:v0.43.0",
+            "my-very-long-service-name-for-production-v2-europe",
+            "1119689014281680",
+            "basic",
+            "tracecontext,baggage",
+            "text-embedding-3-small",
+        ] {
+            assert!(!value_looks_secret(value), "{value}");
+        }
+    }
 
     #[test]
     fn parse_and_render_keep_comments_order_and_raw_values() {

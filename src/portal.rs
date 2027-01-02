@@ -287,7 +287,7 @@ fn variable(key: &str, value: Option<&str>) -> Value {
     let value = value.filter(|v| !v.is_empty());
     let secret = value.map_or_else(
         || envfile::is_secret(key, ""),
-        |v| secrets::is_ref(v) || envfile::is_secret(key, v),
+        |v| secrets::is_ref(v) || envfile::is_secret(key, v) || envfile::value_looks_secret(v),
     );
     json!({
         "key": key,
