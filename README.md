@@ -580,6 +580,32 @@ hostingctl app portal-revoke <cliente> <app>
 Los secretos se pueden reemplazar, nunca leer. Si el despliegue con las variables nuevas no arranca, se restauran
 las anteriores y la app sigue sirviendo.
 
+### Apps propias desde el admin de nubit-control
+
+Para las apps de la casa (no de un cliente externo), el operador ve y cambia sus variables desde el admin de Control
+sin que ningún secreto pase por Control. Se marca el cliente una vez:
+
+```bash
+hostingctl client admin nubit          # --off para quitarlo; `client list` lo muestra como `admin`
+```
+
+- El valor de un secreto se guarda en OpenBao con la identidad de quien lo administra. Desde Control llega solo su
+  referencia (`openbao:<ruta>#<campo>`), y solo a una ruta de la propia app: debe llevar `apps/<cliente>/<app>` como
+  segmentos enteros (`servers/ops/apps/nubit/inbox` o algo debajo). Así una app no recibe el secreto de otra aunque el
+  servidor pueda leer los dos.
+- Antes de guardar, el servidor lee la referencia de OpenBao con su identidad. Si no puede (no existe, sin permiso u
+  OpenBao no responde), no cambia nada: la copia local no cuenta.
+- Un valor en texto se acepta si su nombre no parece un secreto y no es una URL con contraseña. Una variable que ya es
+  referencia no se pisa con texto: se cambia en OpenBao, se apunta a otra referencia o se quita.
+- Las variables que llena hostingctl (la base de un servicio de la app) no se cambian desde Control.
+- Cada cambio despliega la imagen actual; si no arranca, se restauran las variables anteriores. Queda en el historial de
+  deploys con `admin:<usuario de Control>`.
+- Solo el archivo de la app; los de sus roles siguen con `hostingctl env`. Un cliente externo no se puede marcar: sus
+  apps las opera él desde el portal.
+
+El agente lo anuncia como `app.admin.list`, `app.admin.env` y `app.admin.env.set`; sin `client admin` los tres se
+niegan igual que para una app que no existe.
+
 ## Export/import metadata
 
 Exporta clientes, apps, DB servers metadata y grants. No exporta passwords.

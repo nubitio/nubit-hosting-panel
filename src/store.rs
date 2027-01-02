@@ -494,6 +494,13 @@ const MIGRATIONS: &[&str] = &[
     r#"ALTER TABLE app_services ADD COLUMN restored_at TEXT;"#,
     // Alias que el dueño agregó desde el portal, los únicos que puede quitar.
     r#"ALTER TABLE domain_aliases ADD COLUMN by_portal INTEGER NOT NULL DEFAULT 0;"#,
+    // Clientes cuyas apps administra el operador desde el admin de nubit-control.
+    r#"
+    CREATE TABLE IF NOT EXISTS admin_clients (
+        client_id TEXT PRIMARY KEY REFERENCES clients(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL
+    );
+    "#,
 ];
 
 impl Store {
@@ -1967,6 +1974,30 @@ impl Store {
         )?)
     }
 
+    pub fn set_client_admin(&self, client_id: &str, admin: bool) -> Result<()> {
+        if admin {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO admin_clients (client_id, created_at) VALUES (?1, ?2)",
+                params![client_id, Utc::now().to_rfc3339()],
+            )?;
+        } else {
+            self.conn.execute(
+                "DELETE FROM admin_clients WHERE client_id = ?1",
+                [client_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn client_is_admin(&self, slug: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM admin_clients a
+             JOIN clients c ON c.id = a.client_id WHERE c.slug = ?1)",
+            [slug],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn put_portal_grant(&self, app_id: &str, env_keys: &[String]) -> Result<()> {
         self.conn.execute(
             "INSERT INTO app_portal_grants (app_id, env_keys, created_at) VALUES (?1, ?2, ?3)
@@ -2117,6 +2148,22 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn a_client_is_marked_for_the_admin_and_unmarked() {
+        let tmp = tempfile();
+        let store = Store::open(&tmp).unwrap();
+        let client = store.add_client("nubit", "Nubit", None).unwrap();
+        store.add_client("acme", "Acme", None).unwrap();
+        assert!(!store.client_is_admin("nubit").unwrap());
+        store.set_client_admin(&client.id, true).unwrap();
+        store.set_client_admin(&client.id, true).unwrap();
+        assert!(store.client_is_admin("nubit").unwrap());
+        assert!(!store.client_is_admin("acme").unwrap());
+        assert!(!store.client_is_tenant("nubit").unwrap());
+        store.set_client_admin(&client.id, false).unwrap();
+        assert!(!store.client_is_admin("nubit").unwrap());
     }
 
     #[test]

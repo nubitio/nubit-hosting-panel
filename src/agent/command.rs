@@ -32,6 +32,8 @@ pub const NOT_KEPT: &[&str] = &[
     "app.exec",
     "app.backup.download",
     "app.backup.restore",
+    "app.admin.list",
+    "app.admin.env",
 ];
 
 /// Cómo aloja sitios este servidor.
@@ -75,6 +77,9 @@ impl Profile {
                 "app.backup.download",
                 "app.backup.restore",
                 "app.domain.set",
+                "app.admin.list",
+                "app.admin.env",
+                "app.admin.env.set",
             ],
             Profile::IspConfig => &["system.ping", "site.logs.read", "site.usage", "app.deploy"],
         }
